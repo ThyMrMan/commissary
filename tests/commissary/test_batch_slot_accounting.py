@@ -23,7 +23,7 @@ from types import SimpleNamespace
 import pytest
 
 from core.downloads import lifecycle as lc
-from core.downloads.monitor import WebUIDownloadMonitor
+from core.downloads.monitor import MAX_PEER_RETRIES, WebUIDownloadMonitor
 from core.imports import pipeline
 from core.runtime_state import download_batches, download_tasks, tasks_lock
 
@@ -230,7 +230,8 @@ def test_a_sourceless_task_that_exhausted_its_retries_fails():
     now = time.time()
     task = {"status": "downloading", "track_info": {"name": "Harujion"},
             "status_change_time": now - 600, "batch_id": BATCH,
-            "stuck_retry_count": 3, "last_retry_time": now - 60}
+            # upstream's own limit (3, then 8 in 3.7.0)
+            "stuck_retry_count": MAX_PEER_RETRIES, "last_retry_time": now - 60}
     assert mon._should_retry_task(TASK, task, {}, now, []) is True
     assert task["status"] == "failed"
 

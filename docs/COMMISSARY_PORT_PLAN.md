@@ -340,6 +340,20 @@ AcoustID's `client=` included).
     files (hooks re-added; the rename switch now uses upstream's Row/Switch, and the
     naming panel asks for its admin-only routes only when the page's boot profile
     allows it).
+- **3.7.0** (2026-11-29) -> `3.7.0-c.1`. Upstream adds anime episode naming (an anime
+  template, `$absolute`, the library storing each episode's absolute number), player
+  downloads, home videos, notifications, Seerr and more.
+  - The importer's fork `identity` (library naming facts) sits beside upstream's
+    `absolute_of`, `series_type` and `want_titles` in `plan_import`; the import and manual
+    import pass both, on upstream's anime-aware `named` settings.
+  - The renamer's field dicts carry upstream's `absolute` inside the fork's `with_naming`.
+  - An import names by upstream's library absolute number; the grab's own
+    (`search_ctx.absolute`) is only the fallback (`import_fields` no longer sets it, so
+    it can't blank upstream's).
+  - `{absolute}` stays an import-only brace token (LIBRARY_UNAVAILABLE_TOKENS) for now,
+    though upstream's library now stores the number: upstream's hold-when-unknown check
+    reads only `$absolute`.
+  - The no-source watchdog test follows upstream's peer-retry limit (3 -> 8).
 
 ## Decisions (2026-10-20)
 

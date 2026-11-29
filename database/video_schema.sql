@@ -983,6 +983,31 @@ CREATE INDEX IF NOT EXISTS idx_vreq_profile ON video_requests(profile_id);
 CREATE INDEX IF NOT EXISTS idx_vreq_status  ON video_requests(status);
 CREATE INDEX IF NOT EXISTS idx_vreq_title   ON video_requests(kind, tmdb_id);
 
+-- a seerr request soulsync handled (#2324): seerr's webhook sends each request
+-- once per event, and soulsync answers each seerr request id once. what it
+-- told seerr back (approved / declined, partial / available) is kept so it is
+-- said once and the webhooks it causes are known as soulsync's own.
+CREATE TABLE IF NOT EXISTS seerr_request_links (
+    seerr_request_id    INTEGER PRIMARY KEY,
+    seerr_media_id      INTEGER,                   -- seerr's media id, for its media status
+    kind                TEXT NOT NULL,             -- movie | show
+    tmdb_id             INTEGER NOT NULL,
+    profile_id          INTEGER,                   -- the profile it was asked as
+    soulsync_request_id INTEGER,                   -- video_requests.id while it waits for an admin
+    seasons             TEXT,                      -- json list asked for, NULL = every season
+    all_seasons         INTEGER NOT NULL DEFAULT 1,-- the seasons asked are the whole show
+    is4k                INTEGER NOT NULL DEFAULT 0,
+    notification_type   TEXT,                      -- the webhook event it came in on
+    requester           TEXT,                      -- seerr's name for who asked
+    outcome             TEXT NOT NULL,             -- processing | added | waiting | exists | refused | gone
+    seerr_status        INTEGER,                   -- seerr's request status: 1 pending, 2 approved, 3 declined
+    pushed_decision     TEXT,                      -- approved | declined, said to seerr
+    pushed_media        TEXT,                      -- partial | available, said to seerr
+    created_at          TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at          TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_seerr_links_outcome ON seerr_request_links(outcome);
+
 -- every request a profile filed, kept when the request row is withdrawn or
 -- cleared from the history: the request limit counts asks from here, so
 -- deleting your own rows doesn't hand the asks back (v73)
@@ -1201,6 +1226,26 @@ CREATE TABLE IF NOT EXISTS video_watch_state (
     PRIMARY KEY (profile_id, kind, item_id)
 );
 
+-- ── the same title on a second media server (core/video/server_links.py) ──
+-- the library's rows belong to the video server. with plex AND jellyfin
+-- connected, the other server's item for each movie, show and episode is
+-- kept here: its id there, and the watch state both sides had when they were
+-- last compared, so a change on either one can be told from no change and
+-- carried to the other. additive: nothing reads it unless linking is on.
+CREATE TABLE IF NOT EXISTS video_server_links (
+    kind TEXT NOT NULL,               -- movie | show | episode
+    item_id INTEGER NOT NULL,         -- movies.id | shows.id | episodes.id
+    server_source TEXT NOT NULL,      -- the OTHER server: plex | jellyfin
+    server_id TEXT NOT NULL,          -- the item's id there
+    their_play_count INTEGER,         -- that server's watch state at the last compare
+    our_play_count INTEGER,           -- the library row's, at the last compare
+    last_viewed_at TEXT,
+    seen_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (kind, item_id, server_source)
+);
+CREATE INDEX IF NOT EXISTS idx_video_server_links_server
+    ON video_server_links(server_source, kind, server_id);
+
 -- ── file changes (the library manager's history and undo) ──
 -- one row per file a person renamed, moved, deleted or filed under another
 -- episode. enough is kept to put it back: where it was, where the recycle
@@ -1266,3 +1311,50 @@ CREATE TABLE IF NOT EXISTS video_shelf_life_keep (
     set_at TEXT NOT NULL DEFAULT (datetime('now')),
     PRIMARY KEY (kind, tmdb_id)
 );
+
+-- ── home videos (v77) ──
+-- clips from a camera or a phone: a server's "home videos" / "other videos"
+-- library or a folder on disk. never looked up, matched or renamed. the
+-- user_* columns are the person's own edits and a rescan never touches them;
+-- a file gone from disk is marked missing_since, never deleted on the first
+-- miss. sort_at is the date that orders everything: the user's filmed date,
+-- else the one read from the clip, else when it was added.
+CREATE TABLE IF NOT EXISTS home_videos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL,              -- disk | plex | jellyfin
+    source_key TEXT NOT NULL,          -- disk: the file's path; a server: its item id
+    root TEXT NOT NULL,                -- the folder or server library it is in
+    folder TEXT NOT NULL DEFAULT '',   -- its folder under the root: the album
+    album_key TEXT NOT NULL DEFAULT '',
+    path TEXT,                         -- the file (as the server sees it, for a server's)
+    stream_key TEXT,                   -- plex: the part key to relay
+    size_bytes INTEGER,
+    mtime REAL,
+    title TEXT,
+    user_title TEXT,
+    camera_at TEXT,                    -- the clip's own creation time (ffprobe)
+    server_at TEXT,                    -- the date the media server gave it
+    filmed_at TEXT,                    -- local wall time, YYYY-MM-DDTHH:MM:SS
+    filmed_source TEXT,                -- camera | name | server | file | added
+    user_filmed_at TEXT,
+    sort_at TEXT,
+    duration_s REAL,
+    width INTEGER,
+    height INTEGER,
+    video_codec TEXT,
+    audio_codec TEXT,
+    work_state INTEGER NOT NULL DEFAULT 1,  -- 1 needs a look with ffprobe + a picture, 2 a picture, 0 done
+    work_tries INTEGER NOT NULL DEFAULT 0,
+    probed_at TEXT,
+    thumb_path TEXT,
+    thumb_at_s REAL,
+    user_thumb_at_s REAL,
+    notes TEXT,
+    added_at TEXT NOT NULL DEFAULT (datetime('now')),
+    seen_at TEXT,
+    missing_since TEXT,
+    UNIQUE (source, source_key)
+);
+CREATE INDEX IF NOT EXISTS idx_home_videos_root_sort ON home_videos(root, sort_at);
+CREATE INDEX IF NOT EXISTS idx_home_videos_album ON home_videos(album_key, sort_at);
+CREATE INDEX IF NOT EXISTS idx_home_videos_work ON home_videos(work_state) WHERE work_state > 0;

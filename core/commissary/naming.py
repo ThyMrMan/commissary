@@ -335,7 +335,6 @@ def import_fields(dl: dict, parsed: dict, ctx: dict, name: Any) -> Dict[str, Any
     parsed = parsed or {}
     release = dl.get("release_title") or name
     return {
-        "absolute": (ctx or {}).get("absolute"),
         "release_group": parsed.get("group"),
         "edition": parsed.get("edition") or edition_tags(release),
         "three_d": parsed.get("three_d"),
