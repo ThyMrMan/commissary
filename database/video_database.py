@@ -823,7 +823,9 @@ def _naming_needs(conn) -> tuple:
         org = {}
     anime = str(org.get("anime_episode_template") or "").strip()
     tpls = (str(org.get("episode_template") or ""), anime)
-    absolute = any("$absolute" in t or "${absolute}" in t for t in tpls)
+    from core.commissary.naming import template_uses_absolute   # Commissary: {absolute} too
+    absolute = any("$absolute" in t or "${absolute}" in t or template_uses_absolute(t)
+                   for t in tpls)
     return absolute, bool(anime)
 
 

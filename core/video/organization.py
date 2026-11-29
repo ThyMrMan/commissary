@@ -375,7 +375,10 @@ def absolute_unknown(scope: Any, fields: dict, settings: Any) -> bool:
         return False
     s = normalize(settings)
     tpl = str(s.get("episode_template") or "")
-    return ("$absolute" in tpl or "${absolute}" in tpl) and fields.get("absolute") is None
+    # Commissary: a {absolute} / {absolute:000} brace token waits the same way
+    from core.commissary.naming import template_uses_absolute
+    return ((("$absolute" in tpl or "${absolute}" in tpl) or template_uses_absolute(tpl))
+            and fields.get("absolute") is None)
 
 
 def _movie_values(f: dict) -> dict:

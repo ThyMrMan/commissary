@@ -350,9 +350,11 @@ AcoustID's `client=` included).
   - An import names by upstream's library absolute number; the grab's own
     (`search_ctx.absolute`) is only the fallback (`import_fields` no longer sets it, so
     it can't blank upstream's).
-  - `{absolute}` stays an import-only brace token (LIBRARY_UNAVAILABLE_TOKENS) for now,
-    though upstream's library now stores the number: upstream's hold-when-unknown check
-    reads only `$absolute`.
+  - `{absolute}` is no longer import-only: renames fill it from upstream's stored number.
+    Upstream's three `$absolute` checks also see the brace form
+    (`naming.template_uses_absolute`): the rows carry the number
+    (`_naming_needs`), the import looks it up (`absolute_lookup`), and a rename holds a
+    file whose number isn't known yet (`absolute_unknown`).
   - The no-source watchdog test follows upstream's peer-retry limit (3 -> 8).
 
 ## Decisions (2026-10-20)

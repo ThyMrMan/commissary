@@ -786,7 +786,9 @@ def absolute_lookup(db, ids, settings, dl=None):
     check count on, so a show on two servers gets one number either way."""
     tmpl = str((settings or {}).get("episode_template") or "")
     tmdb_id = (ids or {}).get("tmdb_id")
-    if not tmdb_id or ("$absolute" not in tmpl and "${absolute}" not in tmpl):
+    from core.commissary.naming import template_uses_absolute   # Commissary: {absolute} too
+    if not tmdb_id or ("$absolute" not in tmpl and "${absolute}" not in tmpl
+                       and not template_uses_absolute(tmpl)):
         return None
     dl = dl or {}
     own_row = None
