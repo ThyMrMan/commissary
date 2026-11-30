@@ -13,7 +13,7 @@ Three callers have to agree on a name, or the library forks:
   * the settings preview (``PREVIEW_SAMPLES``).
 
 Tokens only an import can know (bit depth, audio languages, the original
-release name, the absolute number) are listed in LIBRARY_UNAVAILABLE_TOKENS, so
+release name) are listed in LIBRARY_UNAVAILABLE_TOKENS, so
 a rename never proposes a shorter name that silently drops them.
 """
 
@@ -314,8 +314,18 @@ PREVIEW_SAMPLES = {
 # (Custom Formats is not here: formats match a NAME, and a library file has one.)
 LIBRARY_UNAVAILABLE_TOKENS = (
     "MediaInfo VideoBitDepth", "MediaInfo AudioLanguages",
-    "Original Title", "Original Filename", "absolute",
+    "Original Title", "Original Filename",
 )
+# (``absolute`` left this list in 3.7.0: the library stores each episode's absolute
+# number, and a file whose number isn't known yet is held, see template_uses_absolute.)
+
+
+def template_uses_absolute(template: Any) -> bool:
+    """A ``{Token}`` template naming the absolute number ({absolute}, {absolute:000}),
+    for upstream's organization.absolute_unknown, which holds such a file in a rename
+    until its number is known rather than renaming it without one."""
+    return (naming_tokens.has_brace_tokens(template)
+            and naming_tokens.canonical("absolute") in naming_tokens.canonical(template))
 
 
 def template_uses_unavailable_tokens(template: Any) -> List[str]:
@@ -335,7 +345,6 @@ def import_fields(dl: dict, parsed: dict, ctx: dict, name: Any) -> Dict[str, Any
     parsed = parsed or {}
     release = dl.get("release_title") or name
     return {
-        "absolute": (ctx or {}).get("absolute"),
         "release_group": parsed.get("group"),
         "edition": parsed.get("edition") or edition_tags(release),
         "three_d": parsed.get("three_d"),

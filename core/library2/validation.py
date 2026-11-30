@@ -81,7 +81,7 @@ def import_reference(context):
     from contextlib import closing
     from core.downloads.origin import _parse_source_info
     from core.imports.context import get_import_track_info
-    from core.library2.retag import _track_rows, _db_data_for_row
+    from core.library2.retag import _track_rows, _db_data_for_row, keeps_various_artists
     track = get_import_track_info(context)
     native = context.get('lib2_entity') or track.get('lib2_entity') or {}
     track_id = native.get('track_id') or _parse_source_info(track.get('source_info')).get('lib2_track_id')
@@ -215,7 +215,7 @@ def quiet_differences(config):
 
 
 def validate_tags(conn, file_id, tags, config):
-    from core.library2.retag import _track_rows, _db_data_for_row
+    from core.library2.retag import _track_rows, _db_data_for_row, keeps_various_artists
     from core.tag_writer import build_tag_diff, total_is_settled
     from core.library2.status import EXPECTED_TAGS
 
@@ -234,6 +234,10 @@ def validate_tags(conn, file_id, tags, config):
         checks[key] = ('not_required' if not diff['file_value'] and not diff['db_value']
                        else 'missing' if not diff['file_value'] else 'unknown' if not diff['db_value'] or diff.get('protected')
                        else 'mismatch' if diff['changed'] else 'correct')
+        if (key == 'albumartist' and checks[key] == 'mismatch'
+                and keeps_various_artists(diff['file_value'], data)):
+            # a compilation filed under its performer: the file is right
+            checks[key] = 'differs'
     for key, number, expected in (('total_tracks', 'track_number', data.get('track_count')),
                                   ('total_discs', 'disc_number', data.get('total_discs'))):
         actual = tags.get(key)
@@ -616,6 +620,30 @@ def finding_summary(conn, file, findings=None):
             | {'category': 'check' if f['finding_type'] in audio_types or f['finding_type'].startswith('quality_') else 'metadata'} for f in findings]
 
 
+def _diff_rows(details):
+    """a re-tag finding's changed rows, by the name finding_verified checks them under"""
+    return {('albumartist' if d.get('file_key') == 'album_artist' else 'cover' if d.get('file_key') == 'cover_art'
+             else d.get('file_key')): d for d in (details.get('diff') or []) if d.get('changed')}
+
+
+def _tag_now_matches(tags, key, wanted) -> bool:
+    """is ``wanted`` what the file's tag snapshot holds for this row? source
+    ids sit under ``source_ids``; everything else is a top-level tag. text is
+    compared as text, a number as a number (a BPM of 120 and "120.0")."""
+    have = (tags.get('source_ids') or {}).get(key)
+    if have in (None, ''):
+        have = tags.get(key) if tags.get(key) not in (None, '') else tags.get(str(key).lower())
+    if have in (None, '') or wanted in (None, ''):
+        return False
+    a, b = str(have).strip(), str(wanted).strip()
+    if a.casefold() == b.casefold():
+        return True
+    try:
+        return round(float(a)) == round(float(b))
+    except (TypeError, ValueError):
+        return False
+
+
 def finding_verified(conn, finding, files):
     """Only close a supported issue on positive evidence, never on a skipped read."""
     kind = finding['finding_type']
@@ -636,8 +664,20 @@ def finding_verified(conn, finding, files):
             if not required:
                 return None
             # 'differs': a difference the settings say to leave alone
-            if any(checks.get(k) not in ('correct', 'not_required', 'differs') for k in required):
-                return False
+            for k in required:
+                state = checks.get(k)
+                if state is None and k in _diff_rows(details):
+                    # #2292: a row the validator has no check for (ISRC, a
+                    # source id, BPM). the check list only knows the core
+                    # fields, so these read as "unverified" forever and a
+                    # finding that only wrote them could never close: 1,536
+                    # of one library's 1,749. they are confirmed the direct
+                    # way, by what is in the file now.
+                    if not _tag_now_matches(tags, k, _diff_rows(details)[k].get('db_value')):
+                        return False
+                    continue
+                if state not in ('correct', 'not_required', 'differs'):
+                    return False
         elif kind == 'missing_cover_art':
             # #2169: judge only what apply can fill. with no cover in the
             # library and none found, apply writes the files' own cover to

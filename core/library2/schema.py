@@ -320,6 +320,12 @@ _INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_lib2_track_files_track ON lib2_track_files(track_id)",
     "CREATE INDEX IF NOT EXISTS idx_lib2_track_files_hash ON lib2_track_files(content_hash)",
     "CREATE INDEX IF NOT EXISTS idx_lib2_track_files_path ON lib2_track_files(path)",
+    # a file is known by its name and its byte size when its path is not the
+    # one on record: the media server's view of a mount, a library that moved
+    # (core/library2/media_server_sync.owned_track_by_file_twin). the size
+    # narrows it to a handful of rows; without this every such lookup read
+    # the whole table.
+    "CREATE INDEX IF NOT EXISTS idx_lib2_track_files_size ON lib2_track_files(size)",
     # upstream 0ca4b0dc5: lookups ask `LOWER(title) = LOWER(?)` (playable check,
     # exports, stats, history importers); LOWER() on the column skips a plain
     # index, so each one read the whole table. Same rows match.
@@ -1171,12 +1177,27 @@ def _backfill_artist_name_keys(cursor: Any) -> int:
     ``name_key IS NULL``, which the index answers as a seek, so it costs
     nothing once the library is keyed.
     """
-    from core.library2.importer import normalize_name
+    from core.library2.importer import NAME_FOLD_CHARS, NAME_FOLD_VERSION, normalize_name
 
     rows = cursor.execute(
         "SELECT id, name FROM lib2_artists WHERE name_key IS NULL"
     ).fetchall()
     updates = [(normalize_name(row[1]), row[0]) for row in rows if row[1]]
+    # #2321: keys made before the fold still hold the hyphen or ordinal sign
+    # as typed. re-keyed once per fold version, so the scan is not every start
+    cursor.execute("CREATE TABLE IF NOT EXISTS _lib2_name_key_fold "
+                   "(version INTEGER PRIMARY KEY, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
+    if cursor.execute("SELECT 1 FROM _lib2_name_key_fold WHERE version=?",
+                      (NAME_FOLD_VERSION,)).fetchone() is None:
+        glob = "*[" + NAME_FOLD_CHARS + "]*"
+        for row in cursor.execute(
+                "SELECT id, name, name_key FROM lib2_artists "
+                "WHERE name_key IS NOT NULL AND name GLOB ?", (glob,)).fetchall():
+            key = normalize_name(row[1])
+            if key != row[2]:
+                updates.append((key, row[0]))
+        cursor.execute("INSERT OR IGNORE INTO _lib2_name_key_fold(version) VALUES(?)",
+                       (NAME_FOLD_VERSION,))
     if not updates:
         return 0
     cursor.executemany("UPDATE lib2_artists SET name_key=? WHERE id=?", updates)

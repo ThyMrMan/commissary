@@ -249,6 +249,33 @@ def _reject(reason: str, bad_release: bool = False) -> dict:
     return {"action": "reject", "reason": reason, "manual": True, "bad_release": bad_release}
 
 
+def _names_other_title(dl: dict, name: str, probe: dict | None, want_titles: Any) -> str | None:
+    """the title a download names when it is not the one wanted, or None.
+
+    the search gate checks the release name, but a grab can get past it (a
+    hand pick, an alias that once folded wrong) and then The.100.S01E01 was
+    filed as 100 Days of Deception. so the import checks again: the release
+    name, the file's own name and the title tag inside the file. a file name
+    or tag only counts when it carries SxxExx or a year beside the title, so
+    'ep01.mkv' or a tag of 'Pilot' never refuse a good file."""
+    titles = want_titles
+    if not titles:
+        titles = _search_ctx(dl).get("titles")
+    if not titles:
+        return None
+    from core.video.release_parse import extract_title, title_region_year, titles_match
+    year = _ctx(dl).get("year")
+    names = [dl.get("release_title")]
+    for extra in (name, (probe or {}).get("container_title")):
+        p = parse_release(extra) if extra else {}
+        if p.get("season") is not None or title_region_year(extra):
+            names.append(extra)
+    for n in names:
+        if n and not titles_match(n, titles, year):
+            return extract_title(n) or str(n)
+    return None
+
+
 def _existing_match(scope: str, dest_dir: str, ctx: dict, list_dir: Callable) -> str | None:
     """The basename of a file ALREADY in the destination folder that represents this
     same item (any video for a movie; a matching SxxExx for an episode), or None.
@@ -285,6 +312,17 @@ def _fallback_ids(dl: dict, override: dict, force: bool) -> dict:
     return {"tmdb_id": mid} if (mid and src == "tmdb") else {}
 
 
+def _absolute(absolute_of, scope, season, episode):
+    """an episode's absolute number for $absolute, or None. never raises: a
+    number is a naming nicety, never a reason to fail an import."""
+    if scope != "episode" or absolute_of is None or season is None or episode is None:
+        return None
+    try:
+        return absolute_of(season, episode)
+    except Exception:   # noqa: BLE001 - see above
+        return None
+
+
 def _naming_year(ctx_year, ids):
     """The year the template names a title by: the grab's own, else the one
     resolved for the title (``ids['year']``). Empty values count as missing."""
@@ -299,6 +337,9 @@ def plan_import(dl: dict, src_path: str, *, list_dir: Callable, probe: dict | No
                 expected_duration_sec: float | None = None,
                 ids: dict | None = None, series_name: str | None = None,
                 locked: bool = False,
+                absolute_of: Callable[[Any, Any], Any] | None = None,
+                series_type: str | None = None,
+                want_titles: Any = None,
                 identity: dict | None = None) -> dict:
     """Decide what to do with a finished download. Returns one of:
 
@@ -317,7 +358,13 @@ def plan_import(dl: dict, src_path: str, *, list_dir: Callable, probe: dict | No
     tokens (an episode's are its show's); None = only a TMDB id we're sure of.
     ``series_name`` is what $series renders as for a show the library does not
     own yet, when its plain title's folder is already another show's
-    (core.video.show_folder, #2052); None = the title.
+    (core.video.show_folder, #2052); None = the title. ``absolute_of(season,
+    episode)`` gives an episode's absolute number for $absolute (None when
+    it isn't known); None = $absolute renders empty. ``series_type`` is the
+    show's routing type: 'anime' names the episode by the anime episode
+    template when one is set. ``want_titles`` are every name the title goes
+    by (its own, TMDB's aliases, yours); None = the search context's list.
+    a release or file that names a different show is refused.
 
     MANUAL placement: ``force=True`` with an ``override`` ({scope, title, year, season,
     episode, episode_title, target_dir, media_id}) trusts the user's chosen identity —
@@ -329,7 +376,7 @@ def plan_import(dl: dict, src_path: str, *, list_dir: Callable, probe: dict | No
     (core.commissary.naming_identity), resolved by the caller. None (unowned)
     names from the grab."""
     dl = dl or {}
-    settings = organization.normalize(settings)
+    settings = organization.for_series_type(organization.normalize(settings), series_type)
     override = override or {}
     scope = str(override.get("scope") or _scope_of(dl)).lower() if force else _scope_of(dl)
     name = basename_of(src_path)
@@ -362,6 +409,11 @@ def plan_import(dl: dict, src_path: str, *, list_dir: Callable, probe: dict | No
             return _reject("Looks like a sample, not the feature", bad_release=True)
         if scope not in ("movie", "episode", "youtube"):
             return _reject("Season/complete packs need manual import")
+        if scope in ("movie", "episode"):
+            other = _names_other_title(dl, name, probe, want_titles)
+            if other:
+                return _reject("This is %s, not %s" % (other, ctx.get("title") or "this title"),
+                               bad_release=True)
         if scope == "episode":
             if ctx.get("season") is None or ctx.get("episode") is None:
                 return _reject("Missing season/episode info")
@@ -499,6 +551,8 @@ def plan_import(dl: dict, src_path: str, *, list_dir: Callable, probe: dict | No
             "season": ctx.get("season"),
             "episode": ep, "episode_end": ep_end, "episode_title": ctx.get("episode_title"),
             "air_date": ctx.get("air_date"),
+            "absolute": _absolute(absolute_of, scope, ctx.get("season"), ep),
+            "absolute_end": _absolute(absolute_of, scope, ctx.get("season"), ep_end),
             "quality": quality, "resolution": parsed.get("resolution"),
             "source": parsed.get("source"), "codec": parsed.get("codec"),
             "audio_languages": (probe or {}).get("audio_languages"),
@@ -510,6 +564,9 @@ def plan_import(dl: dict, src_path: str, *, list_dir: Callable, probe: dict | No
             # Commissary: the Sonarr/Radarr {Token} inputs (all optional)
             **import_fields(dl, parsed, ctx, name),
         }
+        # Commissary: the grab's own absolute number when the library knows none
+        if fields.get("absolute") is None and scope == "episode":
+            fields["absolute"] = ctx.get("absolute")
     dest = organization.render_path(scope, root, fields, settings, ext)
     # The library already owns this item at a REAL, resolved location
     # (``library_dir`` — the server-stored path re-rooted by the video path
@@ -624,7 +681,9 @@ def run_import(dl: dict, src_path: str, *, fs: Any, prober: Callable | None = No
                recycle: Callable | None = None,
                expected_duration_sec: float | None = None,
                plan: dict | None = None, ids: dict | None = None,
-               series_name: str | None = None, locked: bool = False) -> dict:
+               series_name: str | None = None, locked: bool = False,
+               absolute_of: Callable[[Any, Any], Any] | None = None,
+               series_type: str | None = None) -> dict:
     """Execute the import and return a DB patch dict for the download row.
 
     ``fs`` is an injected facade with: ``list_dir(dir)->iterable[name]``,
@@ -658,7 +717,8 @@ def run_import(dl: dict, src_path: str, *, fs: Any, prober: Callable | None = No
         plan = plan_import(dl, src_path, list_dir=fs.list_dir, probe=probe_info,
                            settings=settings, force=force, override=override,
                            library_dir=library_dir, expected_duration_sec=expected_duration_sec,
-                           ids=ids, series_name=series_name, locked=locked)
+                           ids=ids, series_name=series_name, locked=locked,
+                           absolute_of=absolute_of, series_type=series_type)
     if plan["action"] == "reject":
         # Commissary: a refused import used to leave no trace in the log.
         logger.info("[Import] %r refused: %s%s | file=%s",
@@ -721,7 +781,10 @@ def run_import(dl: dict, src_path: str, *, fs: Any, prober: Callable | None = No
              "quality_label": plan.get("quality_label") or dl.get("quality_label"),
              # transient (underscore = stripped by update_video_download): lets the
              # monitor fire the 'Quality Upgrade Landed' event trigger
-             "_upgraded": plan["action"] == "upgrade"}
+             "_upgraded": plan["action"] == "upgrade",
+             # transient too: the copy an upgrade replaced, so the library drops
+             # its file row as the new one is written (core/video/library_ingest.py)
+             "_replaced": plan.get("replace_path") if plan["action"] == "upgrade" else None}
     # Copy mode reclaims the download copy UNLESS it's a torrent (keep seeding);
     # move mode already relocated it. Deferred: the caller removes the source only
     # AFTER the completed row is persisted (see docstring).
