@@ -1,9 +1,14 @@
-name: CI
+name: CI (v2)
 
 on:
   push:
-    branches: [main]
+    branches: [v2]
   pull_request:
+    branches: [v2]
+
+concurrency:
+  group: ci-v2-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   backend:

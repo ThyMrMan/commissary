@@ -1,39 +1,70 @@
-name: Build & Push Image (linux/amd64)
+name: Publish Commissary v2 Image (linux/amd64)
 
 on:
+  push:
+    branches: [v2]
+    tags:
+      - "v2.*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional image tag (defaults to latest + short SHA)"
+        description: "Optional extra tag (e.g. v2.0.0)"
         required: false
         default: ""
-  push:
-    tags:
-      - "v*"
+      also_latest:
+        description: "Also move the :latest tag to this v2 build"
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: publish-v2-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -e ".[dev]"
+      - run: ruff check .
+      - run: pytest -q
+
   publish:
+    needs: [verify]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v4
+
+      # GHCR requires lowercase repository owner
+      - name: Set lowercase owner
+        run: echo "OWNER=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
+
       - uses: docker/setup-buildx-action@v3
+
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
       - id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository_owner }}/commissary-v2
+          images: ghcr.io/${{ env.OWNER }}/commissary
           tags: |
-            type=raw,value=latest
-            type=sha,prefix=sha-
+            type=raw,value=v2
+            type=sha,prefix=v2-
             type=ref,event=tag
             type=raw,value=${{ github.event.inputs.tag }},enable=${{ github.event.inputs.tag != '' }}
+            type=raw,value=latest,enable=${{ github.event.inputs.also_latest == true }}
+
       - uses: docker/build-push-action@v6
         with:
           context: .

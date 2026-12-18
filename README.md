@@ -13,4 +13,4 @@ Lean, fast, single-container media requester, grabber, and organizer for **Movie
   ```
 
 ## Running with Docker (Unraid)
-See [docker-compose.yml](docker-compose.yml). Default port is `8080`, volumes are `/config`, `/data`, `/media`, and `/downloads`, and GHCR image is `ghcr.io/thymrman/commissary-v2:latest` (`linux/amd64`).
+See [docker-compose.yml](docker-compose.yml). Default port is `8080`, volumes are `/config`, `/data`, `/media`, and `/downloads`, and the Unraid image is `ghcr.io/thymrman/commissary:v2` (`linux/amd64`, auto-published on every push to `v2`).

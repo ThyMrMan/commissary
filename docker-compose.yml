@@ -1,6 +1,6 @@
 services:
-  commissary-v2:
-    image: ghcr.io/thymrman/commissary-v2:latest
+  commissary:
+    image: ghcr.io/thymrman/commissary:v2
     container_name: commissary-v2
     restart: unless-stopped
     ports:
