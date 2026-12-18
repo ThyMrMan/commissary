@@ -92,6 +92,16 @@ export default function ActivityPage({ user, eventTick, notify }: Props) {
     await load();
   };
 
+  const retryDl = async (id: number) => {
+    try {
+      await api(`/api/downloads/${id}/retry`, { method: 'POST' });
+      notify('Retrying import…');
+      await load();
+    } catch (err) {
+      notify((err as Error).message);
+    }
+  };
+
   return (
     <div>
       <div className="page-head">
@@ -189,9 +199,16 @@ export default function ActivityPage({ user, eventTick, notify }: Props) {
                   </td>
                   {user.is_admin && (
                     <td>
-                      <button className="btn btn-danger btn-sm" onClick={() => cancelDl(d.id)}>
-                        Remove
-                      </button>
+                      <div className="row">
+                        {(d.status === 'failed' || d.status === 'importing') && (
+                          <button className="btn btn-sm" onClick={() => retryDl(d.id)}>
+                            Retry Import
+                          </button>
+                        )}
+                        <button className="btn btn-danger btn-sm" onClick={() => cancelDl(d.id)}>
+                          Remove
+                        </button>
+                      </div>
                     </td>
                   )}
                 </tr>

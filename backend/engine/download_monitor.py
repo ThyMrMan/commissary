@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import os
 import time
 from pathlib import Path
@@ -19,6 +21,8 @@ from backend.domain.packed_release import PACKED, classify, list_directory_files
 from backend.domain.release_parse import parse_release
 from backend.domain.settle import SettleTracker
 from backend.engine.events import EventBus
+
+logger = logging.getLogger("commissary.import")
 
 
 class DownloadMonitor:
@@ -47,6 +51,17 @@ class DownloadMonitor:
                 "SELECT 1 FROM downloads WHERE status IN ('queued', 'downloading', 'settling', 'seeding') LIMIT 1"
             ).fetchone()
         return row is not None
+
+    def recover_stuck_imports(self) -> int:
+        """Reset any rows orphaned in 'importing' after a crash or container restart."""
+        with self.db.write() as conn:
+            cur = conn.execute(
+                "UPDATE downloads SET status='settling', updated_at=datetime('now') WHERE status='importing'"
+            )
+            recovered = int(cur.rowcount or 0)
+        if recovered:
+            logger.warning("Recovered %d download(s) orphaned in 'importing' state -> 'settling'", recovered)
+        return recovered
 
     async def tick(self) -> dict[str, int]:
         if not self.qbit.configured:
@@ -148,6 +163,14 @@ class DownloadMonitor:
                 torrent_name=t["name"],
             )
             if not local_path or not os.path.exists(local_path):
+                logger.warning(
+                    "Download #%s (%s) completed in qBit at %r but not found locally (tried %r, roots=%s)",
+                    dl["id"],
+                    dl["release_title"],
+                    t.get("content_path"),
+                    local_path,
+                    dl_roots,
+                )
                 continue
 
             if dl["status"] != "settling":
@@ -168,10 +191,15 @@ class DownloadMonitor:
                 failed += 1
                 continue
 
-            ok, err = await self._import_completed(dl, local_path, lib)
+            try:
+                ok, err = await self._import_completed(dl, local_path, lib)
+            except Exception as exc:
+                logger.exception("Unhandled error importing download #%s (%s)", dl["id"], dl["release_title"])
+                ok, err = False, f"Import error: {exc}"
             if ok:
                 imported += 1
             else:
+                logger.error("Import failed for download #%s (%s): %s", dl["id"], dl["release_title"], err)
                 await self._fail_download(dl, err or "Import failed", blocklist=False)
                 failed += 1
 
@@ -204,7 +232,15 @@ class DownloadMonitor:
 
         if scope == "movie":
             src = videos[0]
-            probe = probe_file(str(src))
+            logger.info(
+                "Importing movie #%s from %s -> library %r (%s) using mode=%s",
+                dl["id"],
+                src,
+                lib.get("name"),
+                lib.get("root_path"),
+                mode,
+            )
+            probe = await asyncio.to_thread(probe_file, str(src))
             with self.db.read() as conn:
                 mv = (
                     conn.execute(
@@ -231,18 +267,29 @@ class DownloadMonitor:
                 locked=bool(mv["import_locked"]) if mv else False,
                 force=bool(ctx.get("force_replace")),
             )
-            res = execute_import(plan, mode=mode, min_free_gb=min_free)
+            res = await asyncio.to_thread(execute_import, plan, mode=mode, min_free_gb=min_free)
             if not res["ok"]:
                 return False, res["error"]
+            logger.info("Imported movie #%s via %s -> %s", dl["id"], res.get("mode"), res["dest_path"])
             self._record_imported_movie(lib, tmdb_id, ctx, res, probe)
             dest_final = res["dest_path"]
         else:
             # Single episode OR season pack
             show = self._ensure_show_row(lib, tmdb_id, ctx)
             if self.settings.get("import.rename_before_import", True) and not show.get("import_locked"):
-                self._rename_existing_show_files(show, lib)
+                await asyncio.to_thread(self._rename_existing_show_files, show, lib)
 
             files_to_import = videos if scope == "season" else [videos[0]]
+            logger.info(
+                "Importing %d file(s) for %s #%s (%s) -> library %r (%s) using mode=%s",
+                len(files_to_import),
+                scope,
+                dl["id"],
+                show["title"],
+                lib.get("name"),
+                lib.get("root_path"),
+                mode,
+            )
             dest_final = ""
             imported_any = False
             last_err = ""
@@ -252,7 +299,7 @@ class DownloadMonitor:
                 e_num = parsed.get("episode") if scope == "season" else (ctx.get("episode_number") or parsed.get("episode"))
                 if s_num is None or e_num is None:
                     continue
-                probe = probe_file(str(vf))
+                probe = await asyncio.to_thread(probe_file, str(vf))
                 with self.db.read() as conn:
                     ep = conn.execute(
                         "SELECT * FROM episodes WHERE show_id=? AND season_number=? AND episode_number=?",
@@ -280,10 +327,18 @@ class DownloadMonitor:
                     locked=bool(show.get("import_locked")),
                     force=bool(ctx.get("force_replace")),
                 )
-                res = execute_import(plan, mode=mode, min_free_gb=min_free)
+                res = await asyncio.to_thread(execute_import, plan, mode=mode, min_free_gb=min_free)
                 if res["ok"]:
                     imported_any = True
                     dest_final = res["dest_path"]
+                    logger.info(
+                        "Imported %s S%02dE%02d via %s -> %s",
+                        show["title"],
+                        int(s_num),
+                        int(e_num),
+                        res.get("mode"),
+                        res["dest_path"],
+                    )
                     self._record_imported_episode(show["id"], int(s_num), int(e_num), res, probe)
                 else:
                     last_err = res["error"]
@@ -313,7 +368,10 @@ class DownloadMonitor:
                 )
 
         if lib.get("plex_section_key") and dest_final:
-            await self.plex.refresh_section(str(lib["plex_section_key"]), path=str(Path(dest_final).parent))
+            try:
+                await self.plex.refresh_section(str(lib["plex_section_key"]), path=str(Path(dest_final).parent))
+            except Exception as exc:
+                logger.warning("Plex refresh after import failed (import succeeded): %s", exc)
 
         self.events.publish("download:update", {"id": dl["id"], "status": next_status, "dest_path": dest_final})
         return True, ""

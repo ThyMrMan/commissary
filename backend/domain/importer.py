@@ -178,15 +178,15 @@ def execute_import(
     if not src.is_file():
         return {"ok": False, "error": f"Source file missing: {src}"}
 
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if min_free_gb > 0:
-        free_gb = shutil.disk_usage(dest.parent).free / (1024**3)
-        if free_gb < min_free_gb:
-            return {"ok": False, "error": f"Insufficient disk space ({free_gb:.1f} GB < {min_free_gb:.1f} GB)"}
-
     tmp_dest = dest.with_name(f".{dest.name}.{uuid.uuid4().hex[:8]}.tmp")
     used_mode = mode
     try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if min_free_gb > 0:
+            free_gb = shutil.disk_usage(dest.parent).free / (1024**3)
+            if free_gb < min_free_gb:
+                return {"ok": False, "error": f"Insufficient disk space ({free_gb:.1f} GB < {min_free_gb:.1f} GB)"}
+
         if mode == "hardlink":
             try:
                 os.link(src, tmp_dest)
@@ -208,8 +208,11 @@ def execute_import(
 
         os.replace(tmp_dest, dest)
     except Exception as exc:
-        tmp_dest.unlink(missing_ok=True)
-        return {"ok": False, "error": f"Import failed: {exc}"}
+        try:
+            tmp_dest.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return {"ok": False, "error": f"Import failed ({dest.parent}): {exc}"}
 
     replace_path = plan.get("replace_path")
     if replace_path and Path(replace_path).exists() and Path(replace_path).resolve() != dest.resolve():

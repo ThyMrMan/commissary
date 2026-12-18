@@ -54,6 +54,7 @@ class Scheduler:
 
     def start(self) -> None:
         if self._task is None or self._task.done():
+            self.monitor.recover_stuck_imports()
             self._stop.clear()
             self._task = asyncio.create_task(self._loop(), name="commissary-scheduler")
 
@@ -138,8 +139,8 @@ class Scheduler:
             if self.monitor.has_active():
                 try:
                     await self.monitor.tick()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.exception("DownloadMonitor tick failed: %s", exc)
 
             for job, key in (
                 ("rss_sync", "schedule.rss_interval_minutes"),

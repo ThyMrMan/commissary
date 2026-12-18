@@ -502,3 +502,33 @@ async def test_complete_series_manual_grab_marks_all_seasons_grabbed_and_blocks_
         assert drain["searched"] == 0 and drain["grabbed"] == 0 and prow_calls == []
 
 
+def test_recover_stuck_imports_and_mkdir_error_handling(stack, tmp_path: Path):
+    from backend.domain.importer import execute_import
+
+    db, settings, _, _ = stack
+    with db.write() as conn:
+        conn.execute(
+            """INSERT INTO downloads (kind, tmdb_id, release_title, status, context_json)
+               VALUES ('movie', 155, 'The.Dark.Knight.2008.1080p.mkv', 'importing', '{}')"""
+        )
+
+    monitor = DownloadMonitor(db, settings, QBittorrentClient(settings), PlexClient(settings), EventBus())
+    assert monitor.recover_stuck_imports() == 1
+    with db.read() as conn:
+        st = conn.execute("SELECT status FROM downloads LIMIT 1").fetchone()["status"]
+        assert st == "settling"
+
+    # Destination parent is a regular file -> mkdir raises FileExistsError/OSError; execute_import must catch it
+    src = tmp_path / "src.mkv"
+    src.write_bytes(b"video bytes")
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_bytes(b"x")
+    res = execute_import(
+        {"action": "import", "src_path": str(src), "dest_path": str(blocker / "sub" / "dest.mkv")},
+        mode="hardlink",
+    )
+    assert res["ok"] is False
+    assert "Import failed" in res["error"]
+
+
+

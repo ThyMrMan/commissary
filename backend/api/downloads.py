@@ -190,6 +190,27 @@ async def list_downloads(request: Request, _user: CurrentUser = Depends(require_
     return {"downloads": rows}
 
 
+@router.post("/api/downloads/{dl_id}/retry")
+async def retry_download_import(
+    dl_id: int,
+    request: Request,
+    _admin: CurrentUser = Depends(require_admin),
+):
+    db = request.app.state.db
+    with db.read() as conn:
+        row = conn.execute("SELECT id, status FROM downloads WHERE id = ?", (dl_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Download not found")
+    with db.write() as conn:
+        conn.execute(
+            "UPDATE downloads SET status='settling', error='', updated_at=datetime('now') WHERE id = ?",
+            (dl_id,),
+        )
+    request.app.state.scheduler.wake()
+    request.app.state.events.publish("download:update", {"id": dl_id, "status": "settling"})
+    return {"ok": True, "status": "settling"}
+
+
 @router.delete("/api/downloads/{dl_id}")
 async def cancel_download(
     dl_id: int,
