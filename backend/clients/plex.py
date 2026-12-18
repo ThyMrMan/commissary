@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import ipaddress
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 import httpx
 
@@ -74,14 +75,40 @@ class PlexClient:
     def configured(self) -> bool:
         return bool(self.base_url and self.token)
 
+    @staticmethod
+    def _is_ip_url(url: str) -> bool:
+        host = urlparse(url).hostname or ""
+        try:
+            ipaddress.ip_address(host)
+            return True
+        except ValueError:
+            return False
+
     async def _req(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
         if self._http is not None:
             r = await self._http.request(method, url, timeout=25.0, **kwargs)
-        else:
-            async with httpx.AsyncClient(timeout=25.0) as client:
+            r.raise_for_status()
+            return r
+
+        is_plex_cloud = url.startswith(PLEX_TV)
+        # Plex's local TLS cert is issued for *.plex.direct, not raw LAN IPs;
+        # keep strict TLS on plex.tv cloud endpoints.
+        verify = True if is_plex_cloud else (not self._is_ip_url(url))
+        try:
+            async with httpx.AsyncClient(timeout=25.0, verify=verify) as client:
                 r = await client.request(method, url, **kwargs)
-        r.raise_for_status()
-        return r
+            r.raise_for_status()
+            return r
+        except httpx.RemoteProtocolError:
+            # Plex "Secure connections = Required" drops plain http:// with empty response;
+            # retry automatically over https:// for local server URLs.
+            if not is_plex_cloud and url.startswith("http://"):
+                https_url = "https://" + url[7:]
+                async with httpx.AsyncClient(timeout=25.0, verify=not self._is_ip_url(https_url)) as client:
+                    r = await client.request(method, https_url, **kwargs)
+                r.raise_for_status()
+                return r
+            raise
 
     # ── Plex OAuth PIN Sign-In ──────────────────────────────────────────────
 
