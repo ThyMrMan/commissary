@@ -170,6 +170,27 @@ async def save_title_overrides(
     return {"ok": True}
 
 
+class ShowMonitorBody(BaseModel):
+    monitored: bool
+
+
+@router.patch("/shows/{show_id}/monitor")
+async def set_show_monitored(
+    show_id: int,
+    body: ShowMonitorBody,
+    request: Request,
+    _admin: CurrentUser = Depends(require_admin),
+):
+    with request.app.state.db.write() as conn:
+        cur = conn.execute(
+            "UPDATE shows SET monitored=?, updated_at=datetime('now') WHERE id=?",
+            (1 if body.monitored else 0, show_id),
+        )
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Show not found")
+    return {"ok": True, "monitored": body.monitored}
+
+
 @router.post("/shows/{show_id}/sync-tvdb")
 async def sync_show_tvdb(
     show_id: int, request: Request, _admin: CurrentUser = Depends(require_admin)

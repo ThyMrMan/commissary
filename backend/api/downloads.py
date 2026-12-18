@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -69,16 +70,19 @@ class ManualImportExecuteBody(BaseModel):
 
 @router.get("/api/wishlist")
 async def list_wishlist(request: Request, _user: CurrentUser = Depends(require_user)):
+    today = dt.date.today().isoformat()
     with request.app.state.db.read() as conn:
-        rows = [
-            dict(r)
-            for r in conn.execute(
-                """SELECT w.*, l.name AS target_library_name
-                   FROM wishlist w LEFT JOIN libraries l ON l.id = w.target_library_id
-                   WHERE w.status != 'completed'
-                   ORDER BY w.created_at DESC"""
-            ).fetchall()
-        ]
+        rows = []
+        for r in conn.execute(
+            """SELECT w.*, l.name AS target_library_name
+               FROM wishlist w LEFT JOIN libraries l ON l.id = w.target_library_id
+               WHERE w.status != 'completed'
+               ORDER BY w.created_at DESC"""
+        ).fetchall():
+            d = dict(r)
+            air = str(d.get("air_date") or "")[:10]
+            d["is_upcoming"] = bool(d["kind"] == "episode" and len(air) == 10 and air > today)
+            rows.append(d)
     return {"items": rows}
 
 

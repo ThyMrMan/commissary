@@ -8,6 +8,8 @@ interface WishRow {
   year?: number | null;
   season_number?: number | null;
   episode_number?: number | null;
+  air_date?: string | null;
+  is_upcoming?: boolean;
   target_library_name?: string | null;
   status: string;
   note: string;
@@ -92,6 +94,9 @@ export default function ActivityPage({ user, eventTick, notify }: Props) {
           <div className="row">
             <button className="btn btn-primary btn-sm" onClick={() => runJob('wishlist_drain')}>
               Search Wishlist Now
+            </button>
+            <button className="btn btn-sm" onClick={() => runJob('show_monitor')}>
+              Check New Episodes
             </button>
             <button className="btn btn-sm" onClick={() => runJob('rss_sync')}>
               Run RSS Sync
@@ -197,9 +202,13 @@ export default function ActivityPage({ user, eventTick, notify }: Props) {
                   </td>
                   <td>{w.target_library_name || 'Default'}</td>
                   <td>
-                    <span className={`badge ${w.status === 'held' ? 'badge-warn' : 'badge-blue'}`}>
-                      {w.status}
-                    </span>
+                    {w.is_upcoming ? (
+                      <span className="badge">Upcoming ({w.air_date})</span>
+                    ) : (
+                      <span className={`badge ${w.status === 'held' ? 'badge-warn' : 'badge-blue'}`}>
+                        {w.status}
+                      </span>
+                    )}
                   </td>
                   <td className="media-sub">{w.note || '—'}</td>
                   {user.is_admin && (

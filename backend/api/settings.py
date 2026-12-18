@@ -326,7 +326,7 @@ async def list_job_runs(request: Request, _admin: CurrentUser = Depends(require_
 
 @router.post("/api/jobs/{name}/run")
 async def trigger_job(name: str, request: Request, _admin: CurrentUser = Depends(require_admin)):
-    if name not in ("plex_sync", "rss_sync", "wishlist_drain", "download_poll"):
+    if name not in ("plex_sync", "rss_sync", "wishlist_drain", "show_monitor", "download_poll"):
         raise HTTPException(status_code=400, detail=f"Unknown job: {name}")
     return await request.app.state.scheduler.trigger_job(name)
 

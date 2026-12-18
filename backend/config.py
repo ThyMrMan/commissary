@@ -48,6 +48,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "schedule.rss_interval_minutes": 15,
     "schedule.wishlist_interval_minutes": 30,
     "schedule.plex_sync_interval_minutes": 360,
+    "schedule.show_monitor_interval_minutes": 360,
     "schedule.download_poll_seconds": 10,
     "schedule.settle_seconds": 15,
     # Import & acquisition rules

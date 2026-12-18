@@ -24,9 +24,11 @@ interface ShowRow {
   library_id?: number | null;
   title: string;
   year?: number | null;
+  status?: string | null;
   library_name?: string;
   series_type: string;
   numbering_source: string;
+  monitored: number;
   owned_episodes: number;
   total_episodes: number;
   import_locked?: number;
@@ -197,6 +199,23 @@ export default function LibraryPage({ user, libraries, notify }: Props) {
     }
   };
 
+  const toggleMonitor = async (show: ShowRow) => {
+    const next = !show.monitored;
+    await api(`/api/library/shows/${show.id}/monitor`, {
+      method: 'PATCH',
+      body: JSON.stringify({ monitored: next }),
+    });
+    notify(
+      next
+        ? `Monitoring "${show.title}" for newly aired episodes`
+        : `Stopped monitoring "${show.title}"`,
+    );
+    await load();
+    if (detailShow && detailShow.show.id === show.id) {
+      await openShow(show.id);
+    }
+  };
+
   const syncTvdb = async () => {
     if (!detailShow) return;
     try {
@@ -363,6 +382,7 @@ export default function LibraryPage({ user, libraries, notify }: Props) {
                 <th>Show</th>
                 <th>Library</th>
                 <th>Order</th>
+                <th>Tracking</th>
                 <th>Episodes</th>
                 <th>Actions</th>
               </tr>
@@ -378,11 +398,26 @@ export default function LibraryPage({ user, libraries, notify }: Props) {
                     >
                       {s.title} {s.year ? `(${s.year})` : ''}
                     </button>
+                    {s.status && <div className="media-sub">{s.status}</div>}
                   </td>
                   <td>{s.library_name || '—'}</td>
                   <td>
                     <span className="badge">{s.numbering_source.toUpperCase()}</span>{' '}
                     <span className="badge">{s.series_type}</span>
+                  </td>
+                  <td>
+                    {user.is_admin ? (
+                      <button
+                        className={`btn btn-sm ${s.monitored ? 'btn-primary' : ''}`}
+                        onClick={() => toggleMonitor(s)}
+                      >
+                        {s.monitored ? 'Monitored' : 'Unmonitored'}
+                      </button>
+                    ) : (
+                      <span className={`badge ${s.monitored ? 'badge-ok' : ''}`}>
+                        {s.monitored ? 'Monitored' : 'Unmonitored'}
+                      </span>
+                    )}
                   </td>
                   <td>
                     {s.owned_episodes} / {s.total_episodes}

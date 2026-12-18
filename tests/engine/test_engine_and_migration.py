@@ -13,13 +13,15 @@ from backend.clients.plex import PlexClient
 from backend.clients.prowlarr import ProwlarrClient
 from backend.clients.qbittorrent import QBittorrentClient
 from backend.clients.tmdb import TMDBClient
+from backend.clients.tvdb import TVDBClient
 from backend.config import SettingsStore
 from backend.crypto import CryptoBox
 from backend.db import Database
-from backend.engine.acquisition import run_rss_sync, run_wishlist_drain
+from backend.engine.acquisition import is_episode_due, run_rss_sync, run_wishlist_drain
 from backend.engine.download_monitor import DownloadMonitor
 from backend.engine.events import EventBus
 from backend.engine.manual_import import preview_manual_import, run_manual_import
+from backend.engine.show_monitor import sync_monitored_shows
 from backend.migrate_soulsync import import_from_soulsync_db
 
 
@@ -323,3 +325,98 @@ def test_soulsync_video_db_migration(tmp_path: Path):
     assert res["imported"]["title_overrides"] == 1
     assert res["imported"]["wishlist"] == 1  # YouTube 'video' row skipped!
     assert settings.get("plex.url") == "http://192.168.1.5:32400"
+
+
+async def test_unaired_episodes_skipped_and_monitored_shows_auto_enqueue(stack):
+    db, settings, _, _ = stack
+    settings.set("tmdb.api_key", "tmdb-test-key")
+    assert is_episode_due("2025-01-01", today="2026-12-18") is True
+    assert is_episode_due("2099-01-01", today="2026-12-18") is False
+    assert is_episode_due("", today="2026-12-18") is True
+
+    # Seed an ongoing monitored show (owns S02E01), an ended monitored show, and an unmonitored show
+    with db.write() as conn:
+        tv_id = conn.execute("SELECT id FROM libraries WHERE kind='show' AND series_type='standard'").fetchone()["id"]
+        c1 = conn.execute(
+            "INSERT INTO shows (tmdb_id, library_id, title, year, status, monitored) VALUES (901, ?, 'Ongoing Show', 2024, 'Returning Series', 1)",
+            (tv_id,),
+        )
+        ongoing_id = int(c1.lastrowid)
+        conn.execute(
+            "INSERT INTO episodes (show_id, season_number, episode_number, title, air_date, has_file) VALUES (?, 2, 1, 'Ep 1', '2026-12-01', 1)",
+            (ongoing_id,),
+        )
+        conn.execute(
+            "INSERT INTO shows (tmdb_id, library_id, title, year, status, monitored) VALUES (902, ?, 'Finished Show', 2019, '', 1)",
+            (tv_id,),
+        )
+        conn.execute(
+            "INSERT INTO shows (tmdb_id, library_id, title, year, status, monitored) VALUES (903, ?, 'Ignored Show', 2024, 'Returning Series', 0)",
+            (tv_id,),
+        )
+
+    def tmdb_handler(req: httpx.Request) -> httpx.Response:
+        if "/tv/901/season/2" in req.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "episodes": [
+                        {"season_number": 2, "episode_number": 1, "name": "Ep 1", "air_date": "2026-12-01"},
+                        {"season_number": 2, "episode_number": 2, "name": "Ep 2", "air_date": "2026-12-15"},
+                        {"season_number": 2, "episode_number": 3, "name": "Ep 3 Future", "air_date": "2099-01-01"},
+                    ]
+                },
+            )
+        if "/tv/901" in req.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "id": 901,
+                    "name": "Ongoing Show",
+                    "status": "Returning Series",
+                    "seasons": [{"season_number": 1, "episode_count": 8}, {"season_number": 2, "episode_count": 3}],
+                },
+            )
+        if "/tv/902" in req.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "id": 902,
+                    "name": "Finished Show",
+                    "status": "Ended",
+                    "seasons": [{"season_number": 1, "episode_count": 10}],
+                },
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(tmdb_handler)) as t_http:
+        tmdb = TMDBClient(settings, db, http=t_http)
+        tvdb = TVDBClient(settings, db)
+        res = await sync_monitored_shows(db, tmdb, tvdb, today="2026-12-18")
+        assert res["shows_checked"] == 2  # unmonitored 903 skipped
+        assert res["wishlist_added"] == 1  # only S02E02 (aired, missing) — S02E01 owned, S02E03 future, 902 Ended!
+
+    with db.read() as conn:
+        wl = [dict(r) for r in conn.execute("SELECT tmdb_id, season_number, episode_number FROM wishlist").fetchall()]
+        assert wl == [{"tmdb_id": 901, "season_number": 2, "episode_number": 2}]
+        ended_status = conn.execute("SELECT status FROM shows WHERE tmdb_id=902").fetchone()["status"]
+        assert ended_status == "Ended"
+
+    # Also verify wishlist_drain never searches Prowlarr for a future unaired episode
+    with db.write() as conn:
+        conn.execute("DELETE FROM wishlist")
+        conn.execute(
+            "INSERT INTO wishlist (kind, tmdb_id, title, year, season_number, episode_number, air_date, status) VALUES ('episode', 901, 'Ongoing Show', 2024, 2, 3, '2099-01-01', 'wanted')"
+        )
+    prow_calls = []
+
+    def prow_handler(req: httpx.Request) -> httpx.Response:
+        prow_calls.append(str(req.url))
+        return httpx.Response(200, json=[])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(prow_handler)) as p_http:
+        drain = await run_wishlist_drain(
+            db, settings, ProwlarrClient(settings, http=p_http), QBittorrentClient(settings), TMDBClient(settings, db)
+        )
+        assert drain["searched"] == 0 and prow_calls == []
+

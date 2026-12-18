@@ -365,6 +365,14 @@ export default function SettingsPage({ libraries, onLibrariesChanged, notify }: 
               onChange={(e) => setVal('schedule.plex_sync_interval_minutes', Number(e.target.value))}
             />
           </label>
+          <label className="field">
+            New Episode Check Interval (min, 0 = off)
+            <input
+              type="number"
+              value={String(settings['schedule.show_monitor_interval_minutes'] ?? 360)}
+              onChange={(e) => setVal('schedule.show_monitor_interval_minutes', Number(e.target.value))}
+            />
+          </label>
         </div>
       </div>
 

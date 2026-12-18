@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 from typing import Any
 
@@ -77,6 +78,15 @@ def resolve_library_and_profile(
             ).fetchone()
         prof = dict(prof_row) if prof_row else None
     return lib, prof, ovr
+
+
+def is_episode_due(air_date: str | None, *, today: str | None = None) -> bool:
+    """True when an episode has already aired (or has no known air date yet)."""
+    s = str(air_date or "")[:10]
+    if len(s) != 10:
+        return True
+    today_str = today or dt.date.today().isoformat()
+    return s <= today_str
 
 
 def active_download_keys(db: Database) -> set[tuple[Any, ...]]:
@@ -340,6 +350,8 @@ async def run_wishlist_drain(
             if ("movie", tid) not in active:
                 movies_todo.append(row)
         else:
+            if not is_episode_due(row.get("air_date")):
+                continue
             s, e = row.get("season_number"), row.get("episode_number")
             if ("episode", tid, s, e) not in active and not under_active_pack(int(tid), s, active):
                 eps_todo.append(row)
@@ -497,7 +509,7 @@ async def run_rss_sync(
             for r in conn.execute("SELECT * FROM wishlist WHERE status IN ('wanted', 'held')").fetchall()
         ]
 
-    eps = [w for w in wanted if w["kind"] == "episode"]
+    eps = [w for w in wanted if w["kind"] == "episode" and is_episode_due(w.get("air_date"))]
     movies = [w for w in wanted if w["kind"] == "movie"]
     packs = build_season_pack_requests(eps, active, min_episodes=2) if pack_first else []
 
