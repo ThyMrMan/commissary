@@ -24,6 +24,7 @@ class CurrentUser:
     auto_approve: bool
     plex_username: str | None = None
     plex_thumb: str | None = None
+    has_password: bool = False
 
     @property
     def is_admin(self) -> bool:
@@ -38,6 +39,7 @@ class CurrentUser:
             "auto_approve": self.auto_approve,
             "plex_username": self.plex_username,
             "plex_thumb": self.plex_thumb,
+            "has_password": self.has_password,
         }
 
 
@@ -100,6 +102,11 @@ def count_users(db: Database) -> int:
         return int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
 
 
+def count_admins(db: Database) -> int:
+    with db.read() as conn:
+        return int(conn.execute("SELECT COUNT(*) FROM users WHERE role = 'admin'").fetchone()[0])
+
+
 def get_user_by_id(db: Database, user_id: int) -> CurrentUser | None:
     with db.read() as conn:
         row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
@@ -112,7 +119,34 @@ def get_user_by_id(db: Database, user_id: int) -> CurrentUser | None:
         auto_approve=bool(row["auto_approve"]),
         plex_username=row["plex_username"],
         plex_thumb=row["plex_thumb"],
+        has_password=bool(row["password_hash"]),
     )
+
+
+def set_user_password(db: Database, user_id: int, new_password: str) -> None:
+    if len(new_password) < 6:
+        raise ValueError("Password must be at least 6 characters.")
+    pw_hash = hash_password(new_password)
+    with db.write() as conn:
+        cur = conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (pw_hash, user_id))
+        if cur.rowcount == 0:
+            raise LookupError("User not found")
+
+
+def change_own_password(
+    db: Database, user_id: int, current_password: str | None, new_password: str
+) -> None:
+    if len(new_password) < 6:
+        raise ValueError("New password must be at least 6 characters.")
+    with db.read() as conn:
+        row = conn.execute("SELECT password_hash FROM users WHERE id = ?", (user_id,)).fetchone()
+    if not row:
+        raise LookupError("User not found")
+    existing_hash = row["password_hash"]
+    if existing_hash:
+        if not current_password or not verify_password(current_password, existing_hash):
+            raise PermissionError("Current password is incorrect.")
+    set_user_password(db, user_id, new_password)
 
 
 def create_local_user(
@@ -211,10 +245,19 @@ def upsert_plex_user(
 def list_users(db: Database) -> list[dict[str, Any]]:
     with db.read() as conn:
         rows = conn.execute(
-            """SELECT id, username, role, plex_username, plex_thumb, auto_approve, created_at, last_login_at
+            """SELECT id, username, role, plex_username, plex_thumb, auto_approve,
+                      (password_hash IS NOT NULL AND password_hash != '') AS has_password,
+                      created_at, last_login_at
                FROM users ORDER BY id ASC"""
         ).fetchall()
-    return [row_to_dict(r) for r in rows if r is not None]
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        d = row_to_dict(r)
+        if d is not None:
+            d["auto_approve"] = bool(d.get("auto_approve"))
+            d["has_password"] = bool(d.get("has_password"))
+            out.append(d)
+    return out
 
 
 # ── FastAPI Dependencies ─────────────────────────────────────────────────────

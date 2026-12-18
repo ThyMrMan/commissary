@@ -6,6 +6,9 @@ export interface User {
   auto_approve: boolean;
   plex_username?: string | null;
   plex_thumb?: string | null;
+  has_password?: boolean;
+  created_at?: string | null;
+  last_login_at?: string | null;
 }
 
 export interface Library {

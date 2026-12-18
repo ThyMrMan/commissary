@@ -2,19 +2,26 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
 
 from backend.auth import (
     CurrentUser,
     authenticate_local,
+    change_own_password,
     clear_session_cookie,
+    count_admins,
     count_users,
     create_local_user,
     get_current_user,
+    get_user_by_id,
     list_users,
     require_admin,
+    require_user,
     set_session_cookie,
+    set_user_password,
     upsert_plex_user,
 )
 
@@ -30,9 +37,23 @@ class PlexPinStartBody(BaseModel):
     forward_url: str = ""
 
 
+class UserCreateBody(BaseModel):
+    username: str
+    password: str
+    role: str = "member"
+    auto_approve: bool = False
+
+
 class UserPatchBody(BaseModel):
+    username: str | None = None
+    password: str | None = None
     role: str | None = None
     auto_approve: bool | None = None
+
+
+class PasswordChangeBody(BaseModel):
+    current_password: str | None = None
+    new_password: str
 
 
 @router.get("/me")
@@ -128,37 +149,110 @@ async def plex_poll_pin(pin_id: int, request: Request, response: Response):
     return {"authenticated": True, "user": user.to_dict()}
 
 
+@router.post("/password")
+async def auth_change_password(
+    body: PasswordChangeBody,
+    request: Request,
+    user: CurrentUser = Depends(require_user),
+):
+    try:
+        change_own_password(
+            request.app.state.db, user.id, body.current_password, body.new_password
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"ok": True}
+
+
 @router.get("/users")
 async def get_users(request: Request, _admin: CurrentUser = Depends(require_admin)):
     return {"users": list_users(request.app.state.db)}
+
+
+@router.post("/users")
+async def post_user(
+    body: UserCreateBody, request: Request, _admin: CurrentUser = Depends(require_admin)
+):
+    role = body.role if body.role in ("admin", "member") else "member"
+    try:
+        user = create_local_user(
+            request.app.state.db,
+            body.username,
+            body.password,
+            role=role,
+            auto_approve=body.auto_approve,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(status_code=400, detail="Username already exists") from exc
+    return {"user": user.to_dict()}
 
 
 @router.patch("/users/{user_id}")
 async def patch_user(
     user_id: int, body: UserPatchBody, request: Request, admin: CurrentUser = Depends(require_admin)
 ):
+    db = request.app.state.db
+    target = get_user_by_id(db, user_id)
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found")
     if user_id == admin.id and body.role and body.role != "admin":
         raise HTTPException(status_code=400, detail="Cannot demote yourself")
+    if target.is_admin and body.role == "member" and count_admins(db) <= 1:
+        raise HTTPException(status_code=400, detail="Cannot demote the last admin user")
+
     updates: list[str] = []
     params: list[object] = []
+    if body.username is not None:
+        clean = body.username.strip()
+        if not clean:
+            raise HTTPException(status_code=400, detail="Username cannot be empty")
+        updates.append("username = ?")
+        params.append(clean)
     if body.role in ("admin", "member"):
         updates.append("role = ?")
         params.append(body.role)
     if body.auto_approve is not None:
         updates.append("auto_approve = ?")
         params.append(1 if body.auto_approve else 0)
-    if not updates:
-        return {"ok": True}
-    params.append(user_id)
-    with request.app.state.db.write() as conn:
-        conn.execute(f"UPDATE users SET {', '.join(updates)} WHERE id = ?", params)
-    return {"ok": True}
+    if updates:
+        params.append(user_id)
+        try:
+            with db.write() as conn:
+                conn.execute(f"UPDATE users SET {', '.join(updates)} WHERE id = ?", params)
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(status_code=400, detail="Username already exists") from exc
+
+    if body.password is not None:
+        if user_id == admin.id:
+            raise HTTPException(
+                status_code=400,
+                detail="Use Change My Password (/api/auth/password) to update your own password",
+            )
+        try:
+            set_user_password(db, user_id, body.password)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    updated = get_user_by_id(db, user_id)
+    return {"ok": True, "user": updated.to_dict() if updated else None}
 
 
 @router.delete("/users/{user_id}")
 async def delete_user(user_id: int, request: Request, admin: CurrentUser = Depends(require_admin)):
+    db = request.app.state.db
     if user_id == admin.id:
         raise HTTPException(status_code=400, detail="Cannot delete your own account")
-    with request.app.state.db.write() as conn:
+    target = get_user_by_id(db, user_id)
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found")
+    if target.is_admin and count_admins(db) <= 1:
+        raise HTTPException(status_code=400, detail="Cannot delete the last admin user")
+    with db.write() as conn:
         conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
     return {"ok": True}

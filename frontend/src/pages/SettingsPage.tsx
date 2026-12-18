@@ -2,8 +2,10 @@ import { useEffect, useState } from 'react';
 import { api, type Library, type User } from '../api';
 
 interface Props {
+  currentUser: User;
   libraries: Library[];
   onLibrariesChanged: () => Promise<void>;
+  onUserChanged: () => Promise<void>;
   notify: (msg: string) => void;
 }
 
@@ -84,7 +86,13 @@ const EMPTY_DRAFT: LibraryDraft = {
   is_default: false,
 };
 
-export default function SettingsPage({ libraries, onLibrariesChanged, notify }: Props) {
+export default function SettingsPage({
+  currentUser,
+  libraries,
+  onLibrariesChanged,
+  onUserChanged,
+  notify,
+}: Props) {
   const [settings, setSettings] = useState<Record<string, unknown>>({});
   const [qualityLadder, setQualityLadder] = useState<string[]>([]);
   const [users, setUsers] = useState<User[]>([]);
@@ -95,9 +103,25 @@ export default function SettingsPage({ libraries, onLibrariesChanged, notify }: 
   const [migratePath, setMigratePath] = useState('');
   const [replaceDefaults, setReplaceDefaults] = useState(false);
 
-  // Add / Edit library & quality profile modals
+  // Add / Edit library, quality profile & user modals
   const [libDraft, setLibDraft] = useState<LibraryDraft | null>(null);
   const [profDraft, setProfDraft] = useState<ProfileDraft | null>(null);
+  const [newUserDraft, setNewUserDraft] = useState<{
+    username: string;
+    password: string;
+    confirm: string;
+    role: 'admin' | 'member';
+    auto_approve: boolean;
+  } | null>(null);
+  const [pwDraft, setPwDraft] = useState<{
+    userId: number;
+    username: string;
+    isSelf: boolean;
+    hasPassword: boolean;
+    currentPassword: string;
+    newPassword: string;
+    confirm: string;
+  } | null>(null);
 
   const load = async () => {
     const [s, u, p] = await Promise.all([
@@ -125,6 +149,20 @@ export default function SettingsPage({ libraries, onLibrariesChanged, notify }: 
 
   const setVal = (key: string, value: unknown) =>
     setSettings((cur) => ({ ...cur, [key]: value }));
+
+  const saveSettingNow = async (key: string, value: unknown) => {
+    setVal(key, value);
+    try {
+      const res = await api<{ settings: Record<string, unknown> }>('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ [key]: value }),
+      });
+      setSettings(res.settings);
+      notify('Setting updated');
+    } catch (err) {
+      notify((err as Error).message);
+    }
+  };
 
   const saveSettings = async () => {
     const payload: Record<string, unknown> = {};
@@ -288,11 +326,123 @@ export default function SettingsPage({ libraries, onLibrariesChanged, notify }: 
   };
 
   const toggleAutoApprove = async (u: User) => {
-    await api(`/api/auth/users/${u.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ auto_approve: !u.auto_approve }),
+    try {
+      await api(`/api/auth/users/${u.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ auto_approve: !u.auto_approve }),
+      });
+      await load();
+      notify(`Updated auto-approve for ${u.username}`);
+    } catch (err) {
+      notify((err as Error).message);
+    }
+  };
+
+  const changeUserRole = async (u: User, role: 'admin' | 'member') => {
+    try {
+      await api(`/api/auth/users/${u.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ role }),
+      });
+      await load();
+      notify(`Updated ${u.username} role to ${role}`);
+    } catch (err) {
+      notify((err as Error).message);
+    }
+  };
+
+  const removeUser = async (u: User) => {
+    if (!window.confirm(`Delete user "${u.username}"? Their pending requests will also be removed.`)) {
+      return;
+    }
+    try {
+      await api(`/api/auth/users/${u.id}`, { method: 'DELETE' });
+      await load();
+      notify(`Deleted user "${u.username}"`);
+    } catch (err) {
+      notify((err as Error).message);
+    }
+  };
+
+  const createUser = async () => {
+    if (!newUserDraft) return;
+    if (!newUserDraft.username.trim()) {
+      notify('Username is required');
+      return;
+    }
+    if (newUserDraft.password.length < 6) {
+      notify('Password must be at least 6 characters');
+      return;
+    }
+    if (newUserDraft.password !== newUserDraft.confirm) {
+      notify('Passwords do not match');
+      return;
+    }
+    try {
+      await api('/api/auth/users', {
+        method: 'POST',
+        body: JSON.stringify({
+          username: newUserDraft.username.trim(),
+          password: newUserDraft.password,
+          role: newUserDraft.role,
+          auto_approve: newUserDraft.auto_approve,
+        }),
+      });
+      setNewUserDraft(null);
+      await load();
+      notify(`Created user "${newUserDraft.username.trim()}"`);
+    } catch (err) {
+      notify((err as Error).message);
+    }
+  };
+
+  const openPasswordModal = (u: User) =>
+    setPwDraft({
+      userId: u.id,
+      username: u.username,
+      isSelf: u.id === currentUser.id,
+      hasPassword: Boolean(u.has_password),
+      currentPassword: '',
+      newPassword: '',
+      confirm: '',
     });
-    await load();
+
+  const submitPasswordChange = async () => {
+    if (!pwDraft) return;
+    if (pwDraft.newPassword.length < 6) {
+      notify('New password must be at least 6 characters');
+      return;
+    }
+    if (pwDraft.newPassword !== pwDraft.confirm) {
+      notify('New passwords do not match');
+      return;
+    }
+    if (pwDraft.isSelf && pwDraft.hasPassword && !pwDraft.currentPassword) {
+      notify('Current password is required');
+      return;
+    }
+    try {
+      if (pwDraft.isSelf) {
+        await api('/api/auth/password', {
+          method: 'POST',
+          body: JSON.stringify({
+            current_password: pwDraft.currentPassword || null,
+            new_password: pwDraft.newPassword,
+          }),
+        });
+        await onUserChanged();
+      } else {
+        await api(`/api/auth/users/${pwDraft.userId}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ password: pwDraft.newPassword }),
+        });
+      }
+      setPwDraft(null);
+      await load();
+      notify(`Password updated for ${pwDraft.username}`);
+    } catch (err) {
+      notify((err as Error).message);
+    }
   };
 
   const runMigratePath = async () => {
@@ -1042,34 +1192,235 @@ export default function SettingsPage({ libraries, onLibrariesChanged, notify }: 
       </div>
 
       <div className="card">
-        <h2 style={{ marginTop: 0 }}>Users</h2>
+        <div className="page-head" style={{ marginBottom: 12 }}>
+          <h2 style={{ margin: 0 }}>Users &amp; Access</h2>
+          <div className="row">
+            <button
+              className="btn btn-sm"
+              onClick={() => openPasswordModal(currentUser)}
+            >
+              Change My Password
+            </button>
+            <button
+              className="btn btn-primary btn-sm"
+              onClick={() =>
+                setNewUserDraft({
+                  username: '',
+                  password: '',
+                  confirm: '',
+                  role: 'member',
+                  auto_approve: false,
+                })
+              }
+            >
+              + Add User
+            </button>
+          </div>
+        </div>
+        <div className="row" style={{ marginBottom: 14, gap: 18 }}>
+          <label className="row" style={{ fontSize: '0.85rem' }}>
+            <input
+              type="checkbox"
+              checked={Boolean(settings['security.allow_plex_signup'] ?? true)}
+              onChange={(e) => void saveSettingNow('security.allow_plex_signup', e.target.checked)}
+            />
+            Allow new Plex server users to sign in
+          </label>
+          <label className="row" style={{ fontSize: '0.85rem' }}>
+            <input
+              type="checkbox"
+              checked={Boolean(settings['security.default_auto_approve'] ?? false)}
+              onChange={(e) => void saveSettingNow('security.default_auto_approve', e.target.checked)}
+            />
+            Auto-approve requests from new Plex users
+          </label>
+        </div>
         <table>
           <thead>
             <tr>
               <th>Username</th>
               <th>Role</th>
-              <th>Auto-Approve Requests</th>
+              <th>Auto-Approve</th>
+              <th>Last Login</th>
+              <th>Actions</th>
             </tr>
           </thead>
           <tbody>
-            {users.map((u) => (
-              <tr key={u.id}>
-                <td>
-                  <strong>{u.username}</strong> {u.plex_username ? `(${u.plex_username})` : ''}
-                </td>
-                <td>
-                  <span className="badge">{u.role}</span>
-                </td>
-                <td>
-                  <button className="btn btn-sm" onClick={() => toggleAutoApprove(u)}>
-                    {u.auto_approve ? 'Enabled' : 'Disabled'}
-                  </button>
-                </td>
-              </tr>
-            ))}
+            {users.map((u) => {
+              const isSelf = u.id === currentUser.id;
+              return (
+                <tr key={u.id}>
+                  <td>
+                    <strong>{u.username}</strong>{' '}
+                    {isSelf && <span className="badge badge-blue">You</span>}{' '}
+                    {u.plex_username && (
+                      <span className="badge">Plex: {u.plex_username}</span>
+                    )}{' '}
+                    {u.has_password && <span className="badge">Local</span>}
+                  </td>
+                  <td>
+                    <select
+                      value={u.role}
+                      disabled={isSelf}
+                      onChange={(e) => changeUserRole(u, e.target.value as 'admin' | 'member')}
+                    >
+                      <option value="admin">Admin</option>
+                      <option value="member">Member</option>
+                    </select>
+                  </td>
+                  <td>
+                    <button className="btn btn-sm" onClick={() => toggleAutoApprove(u)}>
+                      {u.auto_approve ? 'Enabled' : 'Disabled'}
+                    </button>
+                  </td>
+                  <td style={{ fontSize: '0.82rem', color: 'var(--muted)' }}>
+                    {u.last_login_at ? u.last_login_at.slice(0, 16).replace('T', ' ') : 'Never'}
+                  </td>
+                  <td>
+                    <div className="row">
+                      <button className="btn btn-sm" onClick={() => openPasswordModal(u)}>
+                        {isSelf ? 'Change Password' : 'Set Password'}
+                      </button>
+                      {!isSelf && (
+                        <button className="btn btn-danger btn-sm" onClick={() => removeUser(u)}>
+                          Delete
+                        </button>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>
+
+      {newUserDraft && (
+        <div className="modal-backdrop" onClick={() => setNewUserDraft(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="page-head" style={{ marginBottom: 12 }}>
+              <h2 style={{ margin: 0 }}>Add Local User</h2>
+              <button className="btn btn-sm" onClick={() => setNewUserDraft(null)}>
+                Close
+              </button>
+            </div>
+            <div className="form-grid">
+              <label className="field">
+                Username *
+                <input
+                  value={newUserDraft.username}
+                  placeholder="username"
+                  onChange={(e) => setNewUserDraft({ ...newUserDraft, username: e.target.value })}
+                />
+              </label>
+              <label className="field">
+                Role
+                <select
+                  value={newUserDraft.role}
+                  onChange={(e) =>
+                    setNewUserDraft({
+                      ...newUserDraft,
+                      role: e.target.value as 'admin' | 'member',
+                    })
+                  }
+                >
+                  <option value="member">Member</option>
+                  <option value="admin">Admin</option>
+                </select>
+              </label>
+              <label className="field">
+                Password * (min 6 chars)
+                <input
+                  type="password"
+                  value={newUserDraft.password}
+                  onChange={(e) => setNewUserDraft({ ...newUserDraft, password: e.target.value })}
+                />
+              </label>
+              <label className="field">
+                Confirm Password *
+                <input
+                  type="password"
+                  value={newUserDraft.confirm}
+                  onChange={(e) => setNewUserDraft({ ...newUserDraft, confirm: e.target.value })}
+                />
+              </label>
+            </div>
+            <div className="row" style={{ marginTop: 12 }}>
+              <label className="row" style={{ fontSize: '0.85rem' }}>
+                <input
+                  type="checkbox"
+                  checked={newUserDraft.auto_approve}
+                  onChange={(e) =>
+                    setNewUserDraft({ ...newUserDraft, auto_approve: e.target.checked })
+                  }
+                />
+                Auto-approve media requests
+              </label>
+            </div>
+            <div className="row" style={{ marginTop: 16 }}>
+              <button className="btn btn-primary" onClick={createUser}>
+                Create User
+              </button>
+              <button className="btn" onClick={() => setNewUserDraft(null)}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pwDraft && (
+        <div className="modal-backdrop" onClick={() => setPwDraft(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="page-head" style={{ marginBottom: 12 }}>
+              <h2 style={{ margin: 0 }}>
+                {pwDraft.isSelf
+                  ? 'Change Your Password'
+                  : `Set Password for ${pwDraft.username}`}
+              </h2>
+              <button className="btn btn-sm" onClick={() => setPwDraft(null)}>
+                Close
+              </button>
+            </div>
+            <div className="form-grid">
+              {pwDraft.isSelf && pwDraft.hasPassword && (
+                <label className="field">
+                  Current Password *
+                  <input
+                    type="password"
+                    value={pwDraft.currentPassword}
+                    onChange={(e) => setPwDraft({ ...pwDraft, currentPassword: e.target.value })}
+                  />
+                </label>
+              )}
+              <label className="field">
+                New Password * (min 6 chars)
+                <input
+                  type="password"
+                  value={pwDraft.newPassword}
+                  onChange={(e) => setPwDraft({ ...pwDraft, newPassword: e.target.value })}
+                />
+              </label>
+              <label className="field">
+                Confirm New Password *
+                <input
+                  type="password"
+                  value={pwDraft.confirm}
+                  onChange={(e) => setPwDraft({ ...pwDraft, confirm: e.target.value })}
+                />
+              </label>
+            </div>
+            <div className="row" style={{ marginTop: 16 }}>
+              <button className="btn btn-primary" onClick={submitPasswordChange}>
+                Update Password
+              </button>
+              <button className="btn" onClick={() => setPwDraft(null)}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

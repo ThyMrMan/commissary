@@ -170,3 +170,66 @@ def test_move_show_between_tv_and_anime_libraries(client: TestClient, tmp_path: 
     assert detail["show"]["library_id"] == anime_id
     assert detail["show"]["series_type"] == "anime"
 
+
+def test_user_management_and_password_changes(client: TestClient):
+    setup = client.post("/api/auth/setup", json={"username": "admin", "password": "password123"})
+    assert setup.status_code == 200
+    admin_id = setup.json()["user"]["id"]
+    assert setup.json()["user"]["has_password"] is True
+
+    # Admin changes own password: wrong current password rejected
+    bad_pw = client.post(
+        "/api/auth/password",
+        json={"current_password": "wrongpassword", "new_password": "newpassword123"},
+    )
+    assert bad_pw.status_code == 403
+
+    ok_pw = client.post(
+        "/api/auth/password",
+        json={"current_password": "password123", "new_password": "newpassword123"},
+    )
+    assert ok_pw.status_code == 200
+
+    # Verify old password fails and new password succeeds
+    client.post("/api/auth/logout")
+    assert client.post("/api/auth/login", json={"username": "admin", "password": "password123"}).status_code == 401
+    assert client.post("/api/auth/login", json={"username": "admin", "password": "newpassword123"}).status_code == 200
+
+    # Admin creates a new local user
+    created = client.post(
+        "/api/auth/users",
+        json={"username": "alice", "password": "alicepass1", "role": "member", "auto_approve": True},
+    )
+    assert created.status_code == 200
+    alice_id = created.json()["user"]["id"]
+
+    # Duplicate username blocked
+    dup = client.post(
+        "/api/auth/users",
+        json={"username": "alice", "password": "alicepass2", "role": "member"},
+    )
+    assert dup.status_code == 400
+
+    # Admin resets alice's password & promotes role
+    upd = client.patch(
+        f"/api/auth/users/{alice_id}",
+        json={"role": "admin", "password": "aliceNewPass9"},
+    )
+    assert upd.status_code == 200 and upd.json()["user"]["role"] == "admin"
+
+    # Cannot delete self
+    assert client.delete(f"/api/auth/users/{admin_id}").status_code == 400
+
+    # Alice can log in with the reset password
+    client.post("/api/auth/logout")
+    assert client.post("/api/auth/login", json={"username": "alice", "password": "aliceNewPass9"}).status_code == 200
+
+    # Switch back to admin and delete alice
+    client.post("/api/auth/logout")
+    assert client.post("/api/auth/login", json={"username": "admin", "password": "newpassword123"}).status_code == 200
+    assert client.delete(f"/api/auth/users/{alice_id}").status_code == 200
+
+    users = client.get("/api/auth/users").json()["users"]
+    assert [u["username"] for u in users] == ["admin"]
+
+

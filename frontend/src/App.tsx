@@ -157,11 +157,13 @@ export default function App() {
         )}
         {tab === 'settings' && user.is_admin && (
           <SettingsPage
+            currentUser={user}
             libraries={libraries}
             onLibrariesChanged={async () => {
               const libs = await api<{ libraries: Library[] }>('/api/libraries');
               setLibraries(libs.libraries);
             }}
+            onUserChanged={refreshMe}
             notify={notify}
           />
         )}
