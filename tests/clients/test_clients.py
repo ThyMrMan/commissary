@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from backend.clients.plex import PlexClient
-from backend.clients.prowlarr import ProwlarrClient
+from backend.clients.prowlarr import ProwlarrClient, build_search_queries
 from backend.clients.qbittorrent import QBittorrentClient, extract_magnet_hash, map_torrent_path
 from backend.clients.tmdb import TMDBClient
 from backend.clients.tvdb import TVDBClient
@@ -220,3 +220,12 @@ async def test_plex_oauth_and_scan(env):
         assert acc.username == "alice" and acc.has_server_access is True and acc.is_owner is False
         movies = await plex.scan_movies("1")
         assert len(movies) == 1 and movies[0]["tmdb_id"] == 438631 and movies[0]["resolution"] == "2160p"
+
+
+def test_prowlarr_all_seasons_query_builder():
+    qs = build_search_queries("season", "Breaking Bad", season=None, tvdb_id=81189)
+    queries = [q["query"] for q in qs]
+    assert "{TvdbId:81189}" in queries
+    assert "Breaking Bad Complete" in queries
+    assert "Breaking Bad" in queries
+

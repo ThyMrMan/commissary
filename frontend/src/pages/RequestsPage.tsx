@@ -14,6 +14,7 @@ interface MediaRequest {
   target_library_id?: number | null;
   target_library_name?: string | null;
   seasons: number[];
+  wishlist_seasons?: number[];
   note: string;
   admin_note: string;
   created_at: string;
@@ -107,7 +108,11 @@ export default function RequestsPage({ user, libraries, eventTick, notify }: Pro
                     <strong>{r.title}</strong> {r.year ? `(${r.year})` : ''}
                     <div className="media-sub">
                       {r.kind}
-                      {r.seasons.length > 0 ? ` · Seasons ${r.seasons.join(', ')}` : ''}
+                      {r.seasons.length > 0
+                        ? ` · Seasons ${r.seasons.join(', ')}`
+                        : r.kind === 'show' && r.wishlist_seasons && r.wishlist_seasons.length > 0
+                          ? ` · All Seasons (${r.wishlist_seasons.map((s) => `S${s}`).join(', ')})`
+                          : ''}
                       {r.note ? ` · "${r.note}"` : ''}
                     </div>
                   </td>
@@ -151,16 +156,24 @@ export default function RequestsPage({ user, libraries, eventTick, notify }: Pro
                       {user.is_admin && r.status === 'approved' && (
                         <button
                           className="btn btn-sm"
-                          onClick={() =>
+                          onClick={() => {
+                            const reqSeasons =
+                              r.seasons.length > 0 ? r.seasons : (r.wishlist_seasons || []);
                             setSearchTarget({
                               scope: r.kind === 'movie' ? 'movie' : 'season',
                               tmdb_id: r.tmdb_id,
                               title: r.title,
                               year: r.year,
-                              season_number: r.kind === 'show' ? r.seasons[0] || 1 : null,
+                              season_number:
+                                r.kind === 'show'
+                                  ? reqSeasons.length === 1
+                                    ? reqSeasons[0]
+                                    : null
+                                  : null,
+                              availableSeasons: r.kind === 'show' ? reqSeasons : undefined,
                               target_library_id: r.target_library_id ?? null,
-                            })
-                          }
+                            });
+                          }}
                         >
                           Search Releases
                         </button>

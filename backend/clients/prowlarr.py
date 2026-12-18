@@ -84,6 +84,22 @@ def build_search_queries(
         strategies.append({"query": f"{clean_title} Season {int(season)}", "type": "search", "categories": TV_CATS})
         return strategies
 
+    if scope == "season" and season is None:
+        if tvdb_id:
+            strategies.append(
+                {"query": f"{{TvdbId:{int(tvdb_id)}}}", "type": "tvsearch", "categories": TV_CATS}
+            )
+        elif imdb_n:
+            strategies.append(
+                {"query": f"{{ImdbId:tt{imdb_n}}}", "type": "tvsearch", "categories": TV_CATS}
+            )
+        strategies.append({"query": f"{clean_title} Complete", "type": "search", "categories": TV_CATS})
+        strategies.append({"query": clean_title, "type": "search", "categories": TV_CATS})
+        for alias in (aliases or [])[:1]:
+            if alias.strip().lower() != clean_title.lower():
+                strategies.append({"query": alias.strip(), "type": "search", "categories": TV_CATS})
+        return strategies
+
     strategies.append({"query": clean_title, "type": "search", "categories": TV_CATS})
     return strategies
 

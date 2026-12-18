@@ -138,6 +138,18 @@ async def list_requests(request: Request, user: CurrentUser = Depends(require_us
                    ORDER BY r.id DESC LIMIT 200""",
                 (user.id,),
             ).fetchall()
+        req_ids = [int(r["id"]) for r in rows if r["kind"] == "show"]
+        wl_seasons_map: dict[int, list[int]] = {}
+        if req_ids:
+            placeholders = ",".join("?" for _ in req_ids)
+            for wr in conn.execute(
+                f"""SELECT DISTINCT request_id, season_number
+                    FROM wishlist
+                    WHERE request_id IN ({placeholders}) AND season_number IS NOT NULL AND season_number > 0
+                    ORDER BY season_number ASC""",
+                req_ids,
+            ).fetchall():
+                wl_seasons_map.setdefault(int(wr["request_id"]), []).append(int(wr["season_number"]))
     out = []
     for r in rows:
         d = dict(r)
@@ -145,6 +157,7 @@ async def list_requests(request: Request, user: CurrentUser = Depends(require_us
             d["seasons"] = json.loads(d.pop("seasons_json", "[]") or "[]")
         except ValueError:
             d["seasons"] = []
+        d["wishlist_seasons"] = wl_seasons_map.get(int(d["id"]), [])
         out.append(d)
     return {"requests": out}
 

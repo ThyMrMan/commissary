@@ -257,7 +257,8 @@ def evaluate_candidate(
     cf_score, cf_names = score_custom_formats(title, cfs)
 
     # Composite score: quality rank * 100 + custom formats + proper bonus + bounded seeder tie-break
-    score = q_rank * 100 + cf_score + (15 if parsed.get("proper") else 0) + min(seeders, 50)
+    series_bonus = 250 if (scope == "season" and want_season is None and parsed.get("is_series_pack")) else 0
+    score = q_rank * 100 + cf_score + series_bonus + (15 if parsed.get("proper") else 0) + min(seeders, 50)
     return {
         **cand,
         "parsed": parsed,

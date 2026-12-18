@@ -132,6 +132,24 @@ def test_quality_evaluation_and_cutoff():
     assert blocked["accepted"] is False
     assert any("blocked" in r.lower() for r in blocked["rejection_reasons"])
 
+    # All-seasons / complete-series search (want_season=None) accepts both complete series & season packs, preferring complete series
+    s_pack = evaluate_candidate(
+        {"title": "Breaking.Bad.S02.1080p.BluRay.x264-DEMAND", "seeders": 40, "size_bytes": 25_000_000_000},
+        "season",
+        profile,
+        want_title="Breaking Bad",
+        want_season=None,
+    )
+    complete = evaluate_candidate(
+        {"title": "Breaking.Bad.S01-S05.Complete.1080p.BluRay.x264-DEMAND", "seeders": 40, "size_bytes": 120_000_000_000},
+        "season",
+        profile,
+        want_title="Breaking Bad",
+        want_season=None,
+    )
+    assert s_pack["accepted"] is True and complete["accepted"] is True
+    assert complete["score"] > s_pack["score"]
+
 
 def test_packed_release_and_settle_tracker(tmp_path: Path):
     assert classify(["movie.part01.rar", "movie.part02.rar"]) == PACKED
