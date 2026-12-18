@@ -116,9 +116,10 @@ class QBittorrentClient:
         r = await self._http().post(
             f"{self.base_url}/api/v2/auth/login",
             data={"username": username, "password": password},
-            headers={"Referer": self.base_url},
+            headers={"Referer": self.base_url, "Origin": self.base_url},
         )
-        ok = r.status_code == 200 and r.text.strip().lower() == "ok."
+        # qBittorrent <= 5.1 returns 200 "Ok."; qBittorrent 5.2+ returns 204 No Content
+        ok = r.status_code == 204 or (r.status_code == 200 and r.text.strip().lower() == "ok.")
         self._logged_in = ok
         return ok
 

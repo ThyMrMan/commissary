@@ -175,6 +175,17 @@ async def test_qbittorrent_add_list_files_and_path_mapping(env, tmp_path: Path):
         torrents = await qbit.list_torrents(hashes=[h])
         assert torrents[0]["state"] == "completed"
 
+    # qBittorrent 5.2+ returns 204 No Content on login
+    def qbit_52_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/auth/login"):
+            return httpx.Response(204)
+        return httpx.Response(200, text="v5.2.3")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(qbit_52_handler)) as http52:
+        qbit52 = QBittorrentClient(settings, http=http52)
+        ok, msg = await qbit52.test_connection()
+        assert ok is True and "v5.2.3" in msg
+
 
 async def test_plex_oauth_and_scan(env):
     _, settings = env
