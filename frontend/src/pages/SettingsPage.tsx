@@ -167,7 +167,14 @@ export default function SettingsPage({
   const saveSettings = async () => {
     const payload: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(settings)) {
-      payload[k] = v === '__SET__' ? '__UNCHANGED__' : v;
+      if (k === 'qbittorrent.download_paths' && typeof v === 'string') {
+        payload[k] = v
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+      } else {
+        payload[k] = v === '__SET__' ? '__UNCHANGED__' : v;
+      }
     }
     const res = await api<{ settings: Record<string, unknown> }>('/api/settings', {
       method: 'PUT',
@@ -583,6 +590,18 @@ export default function SettingsPage({
               <option value="move">Move</option>
               <option value="copy">Copy</option>
             </select>
+          </label>
+          <label className="field">
+            Download Root Paths (container path, comma-separated)
+            <input
+              placeholder="/media/downloads/complete"
+              value={
+                Array.isArray(settings['qbittorrent.download_paths'])
+                  ? (settings['qbittorrent.download_paths'] as string[]).join(', ')
+                  : String(settings['qbittorrent.download_paths'] ?? '')
+              }
+              onChange={(e) => setVal('qbittorrent.download_paths', e.target.value)}
+            />
           </label>
           <label className="field">
             Seed Ratio Goal (0 = keep seeding)

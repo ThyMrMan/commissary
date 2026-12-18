@@ -154,7 +154,7 @@ class DownloadMonitor:
             lib = self._load_library(dl.get("target_library_id"))
             dl_roots = self.settings.get("qbittorrent.download_paths", ["/downloads"]) or []
             if isinstance(dl_roots, str):
-                dl_roots = [dl_roots]
+                dl_roots = [r.strip() for r in dl_roots.split(",") if r.strip()]
             local_path = map_torrent_path(
                 t["content_path"],
                 mapping_from=str((lib or {}).get("path_mapping_from") or ""),
