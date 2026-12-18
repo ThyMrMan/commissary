@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import uuid
@@ -16,6 +17,8 @@ from backend.domain.naming import (
 )
 from backend.domain.quality import quality_label, rank_of, validate_scope
 from backend.domain.release_parse import is_sample_file, is_video_file, parse_release
+
+logger = logging.getLogger("commissary.import")
 
 
 def find_video_files(src_path: str) -> list[Path]:
@@ -190,13 +193,25 @@ def execute_import(
         if mode == "hardlink":
             try:
                 os.link(src, tmp_dest)
-            except OSError:
+            except OSError as link_err:
+                logger.warning(
+                    "Hardlink %s -> %s failed (%s); falling back to copy (mount downloads & media under one shared Docker volume for instant hardlinks)",
+                    src,
+                    dest,
+                    link_err,
+                )
                 shutil.copy2(src, tmp_dest)
                 used_mode = "copy"
         elif mode == "move":
             try:
                 os.replace(src, tmp_dest)
-            except OSError:
+            except OSError as move_err:
+                logger.warning(
+                    "Atomic move %s -> %s failed (%s); falling back to copy+unlink",
+                    src,
+                    dest,
+                    move_err,
+                )
                 shutil.copy2(src, tmp_dest)
                 src.unlink(missing_ok=True)
         else:

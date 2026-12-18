@@ -85,11 +85,20 @@ export default function ManualImportPage({ libraries, notify }: Props) {
 
   const execute = async () => {
     try {
-      const res = await api<{ imported: number; failed: number }>('/api/manual-import/execute', {
+      const res = await api<{
+        status?: string;
+        imported?: number;
+        failed?: number;
+        message?: string;
+      }>('/api/manual-import/execute', {
         method: 'POST',
         body: JSON.stringify({ library_id: Number(libraryId), items: previews }),
       });
-      notify(`Imported ${res.imported} file(s), ${res.failed} failed`);
+      if (res.status === 'running') {
+        notify(res.message || 'Import running in background — check Wishlist & Activity');
+      } else {
+        notify(`Imported ${res.imported ?? 0} file(s), ${res.failed ?? 0} failed`);
+      }
       setPreviews([]);
     } catch (err) {
       notify((err as Error).message);

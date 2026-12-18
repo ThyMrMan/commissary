@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from backend import __version__
@@ -101,6 +101,19 @@ def create_app(
     @app.get("/api/health")
     async def health():
         return {"status": "ok", "version": __version__}
+
+    # Unregister any legacy SoulSync v1 PWA service worker cached on the same domain
+    @app.get("/sw.js")
+    async def unregister_legacy_sw():
+        js = (
+            "self.addEventListener('install',()=>self.skipWaiting());"
+            "self.addEventListener('activate',e=>e.waitUntil("
+            "caches.keys().then(ks=>Promise.all(ks.map(k=>caches.delete(k))))"
+            ".then(()=>self.registration.unregister())"
+            ".then(()=>self.clients.matchAll()).then(cs=>cs.forEach(c=>c.navigate(c.url)))"
+            "));"
+        )
+        return Response(content=js, media_type="application/javascript", headers={"Cache-Control": "no-store"})
 
     app.include_router(auth_api.router)
     app.include_router(discover_api.router)

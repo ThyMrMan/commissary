@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import json
+import logging
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -21,6 +23,8 @@ from backend.engine.manual_import import (
 )
 
 router = APIRouter(tags=["downloads"])
+logger = logging.getLogger("commissary.manual_import")
+_BG_TASKS: set[asyncio.Task[Any]] = set()
 
 
 class WishlistAddBody(BaseModel):
@@ -278,7 +282,7 @@ async def manual_import_browse(
 ):
     roots = list_import_roots(request.app.state.settings)
     try:
-        return browse_directory(path, roots)
+        return await asyncio.to_thread(browse_directory, path, roots)
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
@@ -288,7 +292,7 @@ async def manual_import_preview(
     body: ManualImportPreviewBody, request: Request, _admin: CurrentUser = Depends(require_admin)
 ):
     try:
-        items = preview_manual_import(request.app.state.db, **body.model_dump())
+        items = await asyncio.to_thread(preview_manual_import, request.app.state.db, **body.model_dump())
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"items": items}
@@ -298,14 +302,47 @@ async def manual_import_preview(
 async def manual_import_execute(
     body: ManualImportExecuteBody, request: Request, _admin: CurrentUser = Depends(require_admin)
 ):
-    return await run_manual_import(
-        request.app.state.db,
-        request.app.state.settings,
-        request.app.state.plex,
-        items=body.items,
-        library_id=body.library_id,
-        mode=body.mode,
-    )
+    db = request.app.state.db
+    settings = request.app.state.settings
+    plex = request.app.state.plex
+    events = request.app.state.events
+    run_id = db.record_job_start("manual_import")
+    events.publish("job:update", {"job": "manual_import", "status": "running"})
+
+    async def _runner() -> dict[str, Any]:
+        try:
+            res = await run_manual_import(
+                db,
+                settings,
+                plex,
+                items=body.items,
+                library_id=body.library_id,
+                mode=body.mode,
+            )
+            summary = f"imported={res['imported']}, failed={res['failed']}"
+            status = "completed" if res["failed"] == 0 or res["imported"] > 0 else "failed"
+            db.record_job_finish(run_id, status, summary=summary, details=res)
+            events.publish("job:update", {"job": "manual_import", "status": status, "summary": summary})
+            return {"status": status, "job_run_id": run_id, **res}
+        except Exception as exc:
+            logger.exception("Manual import job #%s failed", run_id)
+            db.record_job_finish(run_id, "failed", summary=str(exc))
+            events.publish("job:update", {"job": "manual_import", "status": "failed", "summary": str(exc)})
+            return {"status": "failed", "job_run_id": run_id, "imported": 0, "failed": len(body.items), "error": str(exc)}
+
+    task = asyncio.create_task(_runner(), name=f"manual-import-{run_id}")
+    _BG_TASKS.add(task)
+    task.add_done_callback(_BG_TASKS.discard)
+
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), timeout=3.0)
+    except TimeoutError:
+        return {
+            "status": "running",
+            "job_run_id": run_id,
+            "count": len(body.items),
+            "message": f"Importing {len(body.items)} file(s) in the background — check Wishlist & Activity → Recent Jobs or Docker logs for completion.",
+        }
 
 
 # ── Live SSE Events ─────────────────────────────────────────────────────────

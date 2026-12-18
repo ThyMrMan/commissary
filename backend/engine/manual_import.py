@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
 from pathlib import Path
 from typing import Any
@@ -13,6 +15,8 @@ from backend.domain.episode_numbering import map_absolute_to_season_episode
 from backend.domain.importer import execute_import, find_video_files, plan_import
 from backend.domain.mediainfo import probe_file
 from backend.domain.release_parse import is_sample_file, is_video_file, parse_release
+
+logger = logging.getLogger("commissary.manual_import")
 
 
 def list_import_roots(settings: SettingsStore) -> list[str]:
@@ -141,22 +145,44 @@ async def run_manual_import(
     imported: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
     refresh_dirs: set[str] = set()
+    total = len(items)
+    logger.info(
+        "Starting manual import of %d file(s) -> library %r (%s) using mode=%s",
+        total,
+        lib.get("name"),
+        lib.get("root_path"),
+        use_mode,
+    )
 
-    for item in items:
-        plan = item.get("plan") or {}
-        if plan.get("src_path"):
-            probe = probe_file(str(plan["src_path"]))
+    for idx, item in enumerate(items, start=1):
+        plan = dict(item.get("plan") or {})
+        src_p = str(plan.get("src_path") or "")
+        if src_p:
+            probe = await asyncio.to_thread(probe_file, src_p)
             if probe and probe.get("resolution"):
                 plan["resolution"] = probe["resolution"]
-        res = execute_import(plan, mode=use_mode, min_free_gb=min_free)
+        res = await asyncio.to_thread(execute_import, plan, mode=use_mode, min_free_gb=min_free)
         if res["ok"]:
             imported.append(res)
             refresh_dirs.add(str(Path(res["dest_path"]).parent))
+            logger.info(
+                "Manual import [%d/%d] ok (%s): %s -> %s",
+                idx,
+                total,
+                res.get("mode"),
+                src_p,
+                res["dest_path"],
+            )
         else:
-            failed.append({"src_path": plan.get("src_path"), "error": res["error"]})
+            logger.error("Manual import [%d/%d] failed: %s (%s)", idx, total, src_p, res["error"])
+            failed.append({"src_path": src_p, "error": res["error"]})
 
     if lib.get("plex_section_key"):
         for d in refresh_dirs:
-            await plex.refresh_section(str(lib["plex_section_key"]), path=d)
+            try:
+                await plex.refresh_section(str(lib["plex_section_key"]), path=d)
+            except Exception as exc:
+                logger.warning("Plex refresh after manual import failed: %s", exc)
 
+    logger.info("Manual import complete: imported=%d, failed=%d", len(imported), len(failed))
     return {"imported": len(imported), "failed": len(failed), "results": imported, "errors": failed}

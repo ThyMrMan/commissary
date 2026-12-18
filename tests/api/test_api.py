@@ -31,6 +31,9 @@ def client(tmp_path: Path):
 
 def test_health_setup_auth_and_csrf(client: TestClient):
     assert client.get("/api/health").json()["status"] == "ok"
+    sw = client.get("/sw.js")
+    assert sw.status_code == 200 and "javascript" in sw.headers["content-type"]
+    assert "unregister" in sw.text
     me = client.get("/api/auth/me").json()
     assert me["needs_setup"] is True and me["user"] is None
 
