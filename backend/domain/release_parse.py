@@ -43,6 +43,7 @@ _ABS_E = re.compile(r"(?<![A-Za-z0-9])E(\d{2,4})(?:v\d+)?(?![0-9])", re.I)
 _DASH_ABS = re.compile(r"[\s._-]+-\s*0*(\d{1,4})(?:v\d+)?(?:\s*[\[(]|\s*$|\s+\d{3,4}p)", re.I)
 
 _RES_RE = re.compile(r"\b(2160p|4k|uhd|1080p|1080i|720p|576p|480p|sd)\b", re.I)
+_DIM_RE = re.compile(r"(?<!\d)(\d{3,4})\s*[xX×]\s*(\d{3,4})(?!\d)")
 _SOURCE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("Remux", re.compile(r"\bremux\b", re.I)),
     ("Bluray", re.compile(r"\b(?:blu[\s._-]?ray|bdrip|brrip|bdremux|bdmv)\b", re.I)),
@@ -342,18 +343,16 @@ def titles_match(release_name: Any, want_title: Any, want_year: Any = None) -> b
     file_got = normalize_title(extract_title(stem)) if _NAME_BEFORE_EPISODE.match(stem) else ""
     file_names_other = bool(file_got) and not matches(segs[-1], file_got)
 
-    saw_any = False
     for i, cand in enumerate(cands):
         got = normalize_title(extract_title(cand))
         if not got:
             continue
-        saw_any = True
         is_parent_folder = 0 < i < file_idx
         if is_parent_folder and file_names_other and got in _LIBRARY_FOLDER_NAMES:
             continue
         if matches(cand, got):
             return True
-    return not saw_any
+    return False
 
 
 def parse_release(name: Any) -> dict[str, Any]:
@@ -362,12 +361,24 @@ def parse_release(name: Any) -> dict[str, Any]:
     base = os.path.basename(raw.replace("\\", "/"))
     stem = os.path.splitext(base)[0] if is_video_file(base) else base
 
-    # Resolution
+    # Resolution (explicit tag or WxH dimensions like 720x480 / 1920x1080)
     res = None
     rm = _RES_RE.search(stem)
     if rm:
         val = rm.group(1).lower()
         res = "2160p" if val in ("4k", "uhd", "2160p") else ("1080p" if val == "1080i" else val)
+    else:
+        dm = _DIM_RE.search(stem)
+        if dm:
+            w, h = int(dm.group(1)), int(dm.group(2))
+            if w >= 3200 or h >= 2000:
+                res = "2160p"
+            elif w >= 1800 or h >= 1000:
+                res = "1080p"
+            elif w >= 1200 or h >= 700:
+                res = "720p"
+            elif w >= 500 or h >= 400:
+                res = "480p"
 
     # Source
     source = None

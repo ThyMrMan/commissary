@@ -25,6 +25,10 @@ interface DownloadRow {
   progress: number;
   size_bytes: number;
   quality_label: string;
+  matched_title?: string;
+  matched_season?: number | null;
+  matched_episode?: number | null;
+  source?: string;
   dest_path?: string;
   error: string;
 }
@@ -136,6 +140,23 @@ export default function ActivityPage({ user, eventTick, notify }: Props) {
                       d.release_title
                     )}
                     <div className="media-sub">
+                      {d.matched_title && (
+                        <>
+                          Matched:{' '}
+                          <strong>
+                            {d.matched_title}
+                            {d.kind === 'episode' &&
+                            d.matched_season != null &&
+                            d.matched_episode != null
+                              ? ` S${String(d.matched_season).padStart(2, '0')}E${String(d.matched_episode).padStart(2, '0')}`
+                              : d.kind === 'season' && d.matched_season != null
+                                ? ` S${String(d.matched_season).padStart(2, '0')}`
+                                : ''}
+                          </strong>
+                          {' · '}
+                        </>
+                      )}
+                      {d.source ? `via ${d.source} · ` : ''}
                       {d.indexer_name || d.kind}
                       {d.error ? ` · ${d.error}` : ''}
                     </div>

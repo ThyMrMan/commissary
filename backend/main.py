@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -31,9 +32,22 @@ from backend.engine.scheduler import Scheduler
 _STATIC_DIR = Path(__file__).with_name("static")
 
 
+def _configure_logging() -> None:
+    logger = logging.getLogger("commissary")
+    if not logger.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s", "%Y-%m-%d %H:%M:%S")
+        )
+        logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+
+
 def create_app(
     paths: RuntimePaths | None = None, *, start_scheduler: bool = True
 ) -> FastAPI:
+    _configure_logging()
     rt_paths = paths or RuntimePaths.from_env()
     db = Database(rt_paths.db_path)
     crypto = CryptoBox(rt_paths.key_path)

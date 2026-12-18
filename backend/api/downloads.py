@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -146,13 +147,15 @@ async def grab_release(
 ):
     if not request.app.state.qbit.configured:
         raise HTTPException(status_code=400, detail="qBittorrent is not configured in Settings")
+    ctx = dict(body.context or {})
+    ctx.setdefault("source", "manual")
     res = await enqueue_candidate(
         request.app.state.db,
         request.app.state.settings,
         request.app.state.qbit,
         body.candidate,
         scope=body.scope,
-        context=body.context,
+        context=ctx,
         wishlist_id=body.wishlist_id,
     )
     if not res:
@@ -165,14 +168,22 @@ async def grab_release(
 @router.get("/api/downloads")
 async def list_downloads(request: Request, _user: CurrentUser = Depends(require_user)):
     with request.app.state.db.read() as conn:
-        rows = [
-            dict(r)
-            for r in conn.execute(
-                """SELECT d.*, l.name AS library_name
-                   FROM downloads d LEFT JOIN libraries l ON l.id = d.target_library_id
-                   ORDER BY d.id DESC LIMIT 200"""
-            ).fetchall()
-        ]
+        rows = []
+        for r in conn.execute(
+            """SELECT d.*, l.name AS library_name
+               FROM downloads d LEFT JOIN libraries l ON l.id = d.target_library_id
+               ORDER BY d.id DESC LIMIT 200"""
+        ).fetchall():
+            d = dict(r)
+            try:
+                ctx = json.loads(d.get("context_json") or "{}")
+            except ValueError:
+                ctx = {}
+            d["matched_title"] = ctx.get("title") or ""
+            d["matched_season"] = ctx.get("season_number")
+            d["matched_episode"] = ctx.get("episode_number")
+            d["source"] = ctx.get("source") or ""
+            rows.append(d)
     return {"downloads": rows}
 
 

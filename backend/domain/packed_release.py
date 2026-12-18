@@ -13,7 +13,7 @@ PACKED = "packed"
 UNKNOWN = "unknown"
 
 _ARCHIVE_EXT = frozenset(
-    {".rar", ".zip", ".7z", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".arj", ".cab"}
+    {".rar", ".zip", ".7z", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".arj", ".cab", ".iso", ".img"}
 )
 _PART_RE = re.compile(r"\.(?:r\d{2,3}|z\d{2,3}|\d{3})$", re.I)
 _KIND = {
@@ -27,6 +27,8 @@ _KIND = {
     ".xz": "tar",
     ".arj": "arj",
     ".cab": "cab",
+    ".iso": "iso",
+    ".img": "iso",
 }
 
 

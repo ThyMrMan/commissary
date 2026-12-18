@@ -111,6 +111,11 @@ def score_custom_formats(release_title: str, custom_formats: list[dict[str, Any]
     return total, matched
 
 
+_DISC_IMAGE_RE = re.compile(
+    r"(?:\[[^\]]*\bISO\b[^\]]*\]|\b(?:BDISO|DVDISO|BDMV|VIDEO_TS)\b|\.iso(?![A-Za-z0-9]))", re.I
+)
+
+
 def validate_scope(
     parsed: dict[str, Any],
     scope: str,
@@ -210,6 +215,9 @@ def evaluate_candidate(
     )
     if scope_err:
         reasons.append(scope_err)
+
+    if _DISC_IMAGE_RE.search(title):
+        reasons.append("Raw disc image (ISO/BDMV) not supported")
 
     seeders = int(cand.get("seeders") or 0)
     if min_seeders > 0 and seeders < min_seeders:

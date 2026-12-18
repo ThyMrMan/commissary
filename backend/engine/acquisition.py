@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import logging
 from typing import Any
 
 from backend.clients.prowlarr import ProwlarrClient
@@ -20,6 +21,8 @@ from backend.domain.season_packs import (
     season_finished,
     under_active_pack,
 )
+
+logger = logging.getLogger("commissary.acquisition")
 
 
 def _load_json(raw: Any, default: Any) -> Any:
@@ -295,6 +298,22 @@ async def enqueue_candidate(
                 "UPDATE wishlist SET status='grabbed', note='', last_searched_at=datetime('now'), updated_at=datetime('now') WHERE id=?",
                 (int(wid),),
             )
+    src = context.get("source") or "auto"
+    target_desc = str(context.get("title") or f"tmdb:{context.get('tmdb_id')}")
+    if scope == "episode" and context.get("season_number") is not None and context.get("episode_number") is not None:
+        target_desc += f" S{int(context['season_number']):02d}E{int(context['episode_number']):02d}"
+    elif scope == "season" and context.get("season_number") is not None:
+        target_desc += f" S{int(context['season_number']):02d}"
+    logger.info(
+        "[%s] Grabbed %s for %r -> %r [%s] via %s (wishlist_ids=%s)",
+        src,
+        scope,
+        target_desc,
+        cand["title"],
+        cand.get("quality_label") or "?",
+        cand.get("indexer") or "?",
+        wids,
+    )
     return {"id": dl_id, "qbit_hash": qhash, "release_title": cand["title"]}
 
 
@@ -393,6 +412,7 @@ async def run_wishlist_drain(
         ranked, ctx = await search_and_rank_for_item(db, settings, prowlarr, tmdb, pack)
         best = next((c for c in ranked if c["accepted"]), None)
         if best:
+            ctx["source"] = "wishlist_drain"
             res = await enqueue_candidate(db, settings, qbit, best, scope="season", context=ctx)
             if res:
                 grabbed += 1
@@ -449,6 +469,7 @@ async def run_wishlist_drain(
         )
         best = next((c for c in ranked if c["accepted"]), None)
         if best:
+            ctx["source"] = "wishlist_drain"
             res = await enqueue_candidate(
                 db,
                 settings,
@@ -539,6 +560,7 @@ async def run_rss_sync(
             packs.append(p)
 
     grabbed = 0
+    grab_log: list[dict[str, Any]] = []
     covered: set[tuple[int, int, int]] = set()
 
     # Match season packs from RSS first
@@ -546,6 +568,8 @@ async def run_rss_sync(
         lib, prof, ovr = resolve_library_and_profile(
             db, "show", tmdb_id=int(pack["tmdb_id"]), target_library_id=pack.get("target_library_id")
         )
+        if lib and not lib.get("auto_search", 1):
+            continue
         mode = pack.get("_pack_mode") or effective_pack_mode(
             ovr.get("pack_preference"),
             prof.get("season_pack_preference") if prof else None,
@@ -576,6 +600,7 @@ async def run_rss_sync(
         if matches:
             matches.sort(key=lambda c: c["score"], reverse=True)
             ctx = {
+                "source": "rss_sync",
                 "title": pack["title"],
                 "year": pack.get("year"),
                 "tmdb_id": pack["tmdb_id"],
@@ -587,6 +612,13 @@ async def run_rss_sync(
             }
             if await enqueue_candidate(db, settings, qbit, matches[0], scope="season", context=ctx):
                 grabbed += 1
+                grab_log.append(
+                    {
+                        "scope": "season",
+                        "matched": f"{pack['title']} S{int(pack['season_number']):02d}",
+                        "release": matches[0]["title"],
+                    }
+                )
                 active.add(("season", str(pack["tmdb_id"]), int(pack["season_number"])))
                 for s_n, e_n in pack["pack_members"]:
                     covered.add((int(pack["tmdb_id"]), s_n, e_n))
@@ -611,6 +643,15 @@ async def run_rss_sync(
         lib, prof, ovr = resolve_library_and_profile(
             db, row["kind"], tmdb_id=tid, target_library_id=row.get("target_library_id")
         )
+        if lib and not lib.get("auto_search", 1):
+            continue
+        current_q = _owned_quality(db, row)
+        if current_q:
+            if not (lib and lib.get("allow_upgrades", 1)) or not (prof and prof.get("upgrade_allowed", 1)):
+                continue
+            if meets_cutoff(current_q, prof.get("cutoff_quality") if prof else None):
+                continue
+
         aliases = _load_json(ovr.get("manual_aliases_json"), [])
         blocked = blocklisted_titles(db, row["kind"], tid)
         matches = [
@@ -630,12 +671,14 @@ async def run_rss_sync(
                     release_group_allow=_load_json(ovr.get("release_group_allow_json"), []),
                     release_group_block=_load_json(ovr.get("release_group_block_json"), []),
                     min_seeders=min_seeders,
+                    current_quality=current_q,
                 )
             )["accepted"]
         ]
         if matches:
             matches.sort(key=lambda c: c["score"], reverse=True)
             ctx = {
+                "source": "rss_sync",
                 "title": row["title"],
                 "year": row.get("year"),
                 "tmdb_id": tid,
@@ -651,5 +694,17 @@ async def run_rss_sync(
                 db, settings, qbit, matches[0], scope=row["kind"], context=ctx, wishlist_id=row["id"], request_id=row.get("request_id")
             ):
                 grabbed += 1
+                matched_lbl = (
+                    f"{row['title']} S{int(row['season_number']):02d}E{int(row['episode_number']):02d}"
+                    if row["kind"] == "episode"
+                    else str(row["title"])
+                )
+                grab_log.append(
+                    {"scope": row["kind"], "matched": matched_lbl, "release": matches[0]["title"]}
+                )
+                if row["kind"] == "movie":
+                    active.add(("movie", str(tid)))
+                else:
+                    active.add(("episode", str(tid), int(row["season_number"]), int(row["episode_number"])))
 
-    return {"status": "completed", "feed_items": len(feed), "grabbed": grabbed}
+    return {"status": "completed", "feed_items": len(feed), "grabbed": grabbed, "grabs": grab_log}

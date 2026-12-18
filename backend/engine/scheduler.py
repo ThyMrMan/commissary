@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from typing import Any
 
@@ -18,6 +19,8 @@ from backend.engine.download_monitor import DownloadMonitor
 from backend.engine.events import EventBus
 from backend.engine.library_sync import sync_plex_libraries
 from backend.engine.show_monitor import sync_monitored_shows
+
+logger = logging.getLogger("commissary.scheduler")
 
 
 class Scheduler:
@@ -88,14 +91,16 @@ class Scheduler:
                 res = {"status": "error", "reason": f"Unknown job {name}"}
 
             status = str(res.get("status") or "completed")
-            summary = ", ".join(f"{k}={v}" for k, v in res.items() if k != "status")
+            summary = ", ".join(f"{k}={v}" for k, v in res.items() if k != "status" and not isinstance(v, (list, dict)))
             self.db.record_job_finish(run_id, status, summary=summary, details=res)
             self._last_run[name] = time.monotonic()
+            logger.info("Job %s finished (%s): %s", name, status, summary)
             self.events.publish("job:update", {"job": name, "status": status, "summary": summary})
             if name in ("rss_sync", "wishlist_drain") and res.get("grabbed", 0) > 0:
                 self.wake()
             return res
         except Exception as exc:
+            logger.exception("Job %s failed: %s", name, exc)
             self.db.record_job_finish(run_id, "failed", summary=str(exc))
             self.events.publish("job:update", {"job": name, "status": "failed", "summary": str(exc)})
             return {"status": "failed", "error": str(exc)}

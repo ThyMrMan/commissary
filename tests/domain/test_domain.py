@@ -98,6 +98,11 @@ def test_fansub_arc_and_subtitle_release_matching():
 
     assert titles_match("Attack on Titan/Extras/Wrong Show - S01E01.mkv", "Extras") is False
     assert titles_match("The.Super.2018.1080p.WEB-DL-FGT", "The Super Mario Galaxy Movie") is False
+    # Non-Latin / empty-normalized titles must never wildcard-match unrelated shows
+    cjk_rel = "ぱにぽにだっしゅ！ S01 [Blu-ray][ISO (A)][16:9][AVC][720x480][AC3 2.0][Dual Audio][Softsubs]"
+    assert titles_match(cjk_rel, "The Wire") is False
+    assert titles_match("S01E01.1080p.WEB-DL.mkv", "The Wire") is False
+    assert parse_release(cjk_rel)["resolution"] == "480p"
 
 
 def test_quality_evaluation_and_cutoff():
@@ -150,9 +155,21 @@ def test_quality_evaluation_and_cutoff():
     assert s_pack["accepted"] is True and complete["accepted"] is True
     assert complete["score"] > s_pack["score"]
 
+    # Raw disc ISO release is rejected even if title/season matches
+    iso_rel = evaluate_candidate(
+        {"title": "The.Wire.S01.[Blu-ray][ISO (A)][1920x1080]", "seeders": 20, "size_bytes": 40_000_000_000},
+        "season",
+        profile,
+        want_title="The Wire",
+        want_season=1,
+    )
+    assert iso_rel["accepted"] is False
+    assert any("iso" in r.lower() for r in iso_rel["rejection_reasons"])
+
 
 def test_packed_release_and_settle_tracker(tmp_path: Path):
     assert classify(["movie.part01.rar", "movie.part02.rar"]) == PACKED
+    assert classify(["disc1.iso"]) == PACKED
     assert classify(["movie.mkv", "subs.rar"]) == VIDEO
     assert classify(["movie-sample.mkv", "movie.r00"]) == PACKED
     assert classify([]) == UNKNOWN
