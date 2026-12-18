@@ -56,6 +56,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "import.rename_before_import": True,
     "import.min_free_gb": 5.0,
     "acquisition.season_pack_first": True,
+    "acquisition.season_pack_preference": "prefer_packs",
+    "acquisition.min_pack_episodes": 2,
     "acquisition.season_pack_quiet_days": 14,
     "acquisition.max_grabs_per_run": 10,
     # Auth / security

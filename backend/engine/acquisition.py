@@ -331,6 +331,8 @@ async def run_wishlist_drain(
 
     max_grabs = int(settings.get("acquisition.max_grabs_per_run", 10) or 10)
     pack_first = bool(settings.get("acquisition.season_pack_first", True))
+    global_pack_pref = str(settings.get("acquisition.season_pack_preference") or "")
+    global_min_pack = max(1, int(settings.get("acquisition.min_pack_episodes", 2) or 2))
     quiet_days = int(settings.get("acquisition.season_pack_quiet_days", 14) or 14)
     active = active_download_keys(db)
 
@@ -366,9 +368,10 @@ async def run_wishlist_drain(
             ovr.get("pack_preference"),
             prof.get("season_pack_preference") if prof else None,
             global_pack_first=pack_first,
+            global_pref=global_pack_pref,
         )
         if mode in ("prefer_packs", "packs_only", "only"):
-            min_m = int((prof or {}).get("min_pack_episodes") or 2)
+            min_m = int((prof or {}).get("min_pack_episodes") or global_min_pack)
             packable_by_min.setdefault((min_m, mode), []).append(row)
 
     packs: list[dict[str, Any]] = []
@@ -500,6 +503,8 @@ async def run_rss_sync(
 
     active = active_download_keys(db)
     pack_first = bool(settings.get("acquisition.season_pack_first", True))
+    global_pack_pref = str(settings.get("acquisition.season_pack_preference") or "")
+    global_min_pack = max(1, int(settings.get("acquisition.min_pack_episodes", 2) or 2))
     quiet_days = int(settings.get("acquisition.season_pack_quiet_days", 14) or 14)
     min_seeders = int(settings.get("qbittorrent.min_seeders", 1) or 0)
 
@@ -511,7 +516,27 @@ async def run_rss_sync(
 
     eps = [w for w in wanted if w["kind"] == "episode" and is_episode_due(w.get("air_date"))]
     movies = [w for w in wanted if w["kind"] == "movie"]
-    packs = build_season_pack_requests(eps, active, min_episodes=2) if pack_first else []
+
+    packable_by_min: dict[tuple[int, str], list[dict[str, Any]]] = {}
+    for row in eps:
+        _, prof, ovr = resolve_library_and_profile(
+            db, "show", tmdb_id=int(row["tmdb_id"]), target_library_id=row.get("target_library_id")
+        )
+        mode = effective_pack_mode(
+            ovr.get("pack_preference"),
+            prof.get("season_pack_preference") if prof else None,
+            pack_first,
+            global_pref=global_pack_pref,
+        )
+        if mode in ("prefer_packs", "packs_only", "only"):
+            min_m = int((prof or {}).get("min_pack_episodes") or global_min_pack)
+            packable_by_min.setdefault((min_m, mode), []).append(row)
+
+    packs: list[dict[str, Any]] = []
+    for (min_m, mode), group in packable_by_min.items():
+        for p in build_season_pack_requests(group, active, min_episodes=min_m):
+            p["_pack_mode"] = mode
+            packs.append(p)
 
     grabbed = 0
     covered: set[tuple[int, int, int]] = set()
@@ -521,10 +546,13 @@ async def run_rss_sync(
         lib, prof, ovr = resolve_library_and_profile(
             db, "show", tmdb_id=int(pack["tmdb_id"]), target_library_id=pack.get("target_library_id")
         )
-        mode = effective_pack_mode(
-            ovr.get("pack_preference"), prof.get("season_pack_preference") if prof else None, pack_first
+        mode = pack.get("_pack_mode") or effective_pack_mode(
+            ovr.get("pack_preference"),
+            prof.get("season_pack_preference") if prof else None,
+            pack_first,
+            global_pref=global_pack_pref,
         )
-        if mode == "episodes_only":
+        if mode in ("episodes_only", "prefer_episodes"):
             continue
         aliases = _load_json(ovr.get("manual_aliases_json"), [])
         blocked = blocklisted_titles(db, "season", int(pack["tmdb_id"]))

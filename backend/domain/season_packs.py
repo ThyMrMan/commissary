@@ -24,15 +24,21 @@ def effective_pack_mode(
     show_pref: str | None,
     profile_pref: str | None,
     global_pack_first: bool = True,
+    *,
+    global_pref: str | None = None,
 ) -> str:
     """Resolve effective mode: prefer_packs | prefer_episodes | packs_only | episodes_only | only."""
     aliases = {"prefer": "prefer_packs", "never": "episodes_only"}
+    valid = ("prefer_packs", "prefer_episodes", "packs_only", "episodes_only", "only")
     sp = aliases.get((show_pref or "auto").strip().lower(), (show_pref or "auto").strip().lower())
-    if sp in ("prefer_packs", "prefer_episodes", "packs_only", "episodes_only", "only"):
+    if sp in valid:
         return sp
     pp = aliases.get((profile_pref or "auto").strip().lower(), (profile_pref or "auto").strip().lower())
-    if pp in ("prefer_packs", "prefer_episodes", "packs_only", "episodes_only", "only"):
+    if pp in valid:
         return pp
+    gp = aliases.get((global_pref or "auto").strip().lower(), (global_pref or "auto").strip().lower())
+    if gp in valid:
+        return gp
     return "prefer_packs" if global_pack_first else "episodes_only"
 
 

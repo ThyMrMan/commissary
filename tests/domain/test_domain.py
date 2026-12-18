@@ -157,6 +157,10 @@ def test_season_packs_and_episode_numbering():
     assert effective_pack_mode("only", "episodes_only", global_pack_first=False) == "only"
     assert effective_pack_mode("auto", "packs_only", global_pack_first=False) == "packs_only"
     assert effective_pack_mode("auto", "auto", global_pack_first=True) == "prefer_packs"
+    assert effective_pack_mode("auto", "auto", global_pref="packs_only") == "packs_only"
+    assert effective_pack_mode("auto", "auto", global_pref="episodes_only") == "episodes_only"
+    assert effective_pack_mode("auto", "prefer_packs", global_pref="episodes_only") == "prefer_packs"
+    assert effective_pack_mode("prefer_episodes", "packs_only", global_pref="packs_only") == "prefer_episodes"
     assert season_finished(["2025-01-01", "2025-01-08"], today="2026-01-01") is True
     assert season_finished(["2025-01-01", None], today="2026-01-01") is False
     assert under_active_pack(9, 2, {("season", "9", 2)}) is True

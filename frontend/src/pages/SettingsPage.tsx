@@ -11,7 +11,38 @@ interface QualityProfile {
   id: number;
   name: string;
   kind: 'movie' | 'show';
+  allowed_qualities: string[];
+  cutoff_quality: string;
+  upgrade_allowed: number | boolean;
+  season_pack_preference: string;
+  min_pack_episodes: number;
+  reject_terms: string[];
+  require_terms: string[];
+  is_default: number | boolean;
 }
+
+interface ProfileDraft {
+  id: number | null;
+  name: string;
+  kind: 'movie' | 'show';
+  allowed_qualities: string[];
+  cutoff_quality: string;
+  upgrade_allowed: boolean;
+  season_pack_preference: string;
+  min_pack_episodes: number;
+  reject_terms_text: string;
+  require_terms_text: string;
+  is_default: boolean;
+}
+
+const PACK_PREF_LABELS: Record<string, string> = {
+  auto: 'Follow global',
+  prefer_packs: 'Prefer season packs',
+  only: 'Season packs only (finished seasons)',
+  packs_only: 'Season packs only (always)',
+  prefer_episodes: 'Prefer individual episodes',
+  episodes_only: 'Individual episodes only',
+};
 
 interface LibraryDraft {
   id: number | null;
@@ -55,6 +86,7 @@ const EMPTY_DRAFT: LibraryDraft = {
 
 export default function SettingsPage({ libraries, onLibrariesChanged, notify }: Props) {
   const [settings, setSettings] = useState<Record<string, unknown>>({});
+  const [qualityLadder, setQualityLadder] = useState<string[]>([]);
   const [users, setUsers] = useState<User[]>([]);
   const [profiles, setProfiles] = useState<QualityProfile[]>([]);
   const [plexSections, setPlexSections] = useState<
@@ -63,16 +95,18 @@ export default function SettingsPage({ libraries, onLibrariesChanged, notify }: 
   const [migratePath, setMigratePath] = useState('');
   const [replaceDefaults, setReplaceDefaults] = useState(false);
 
-  // Add / Edit library modal state
+  // Add / Edit library & quality profile modals
   const [libDraft, setLibDraft] = useState<LibraryDraft | null>(null);
+  const [profDraft, setProfDraft] = useState<ProfileDraft | null>(null);
 
   const load = async () => {
     const [s, u, p] = await Promise.all([
-      api<{ settings: Record<string, unknown> }>('/api/settings'),
+      api<{ settings: Record<string, unknown>; quality_ladder: string[] }>('/api/settings'),
       api<{ users: User[] }>('/api/auth/users'),
       api<{ profiles: QualityProfile[] }>('/api/quality-profiles'),
     ]);
     setSettings(s.settings);
+    setQualityLadder(s.quality_ladder || []);
     setUsers(u.users);
     setProfiles(p.profiles);
     try {
@@ -175,6 +209,82 @@ export default function SettingsPage({ libraries, onLibrariesChanged, notify }: 
     await api(`/api/libraries/${id}`, { method: 'DELETE' });
     await onLibrariesChanged();
     notify('Library deleted');
+  };
+
+  const openNewProfile = () =>
+    setProfDraft({
+      id: null,
+      name: '',
+      kind: 'show',
+      allowed_qualities: ['Bluray-1080p', 'WEBDL-1080p', 'WEBRip-1080p'],
+      cutoff_quality: 'WEBDL-1080p',
+      upgrade_allowed: true,
+      season_pack_preference: 'auto',
+      min_pack_episodes: Number(settings['acquisition.min_pack_episodes'] || 2),
+      reject_terms_text: '',
+      require_terms_text: '',
+      is_default: false,
+    });
+
+  const openEditProfile = (p: QualityProfile) =>
+    setProfDraft({
+      id: p.id,
+      name: p.name,
+      kind: p.kind,
+      allowed_qualities: p.allowed_qualities || [],
+      cutoff_quality: p.cutoff_quality || 'WEBDL-1080p',
+      upgrade_allowed: Boolean(p.upgrade_allowed),
+      season_pack_preference: p.season_pack_preference || 'auto',
+      min_pack_episodes: p.min_pack_episodes || 2,
+      reject_terms_text: (p.reject_terms || []).join(', '),
+      require_terms_text: (p.require_terms || []).join(', '),
+      is_default: Boolean(p.is_default),
+    });
+
+  const saveProfileDraft = async () => {
+    if (!profDraft || !profDraft.name.trim()) {
+      notify('Profile name is required');
+      return;
+    }
+    const split = (s: string) =>
+      s
+        .split(',')
+        .map((x) => x.trim())
+        .filter(Boolean);
+    const body = {
+      name: profDraft.name.trim(),
+      kind: profDraft.kind,
+      allowed_qualities: profDraft.allowed_qualities,
+      cutoff_quality: profDraft.cutoff_quality,
+      upgrade_allowed: profDraft.upgrade_allowed,
+      season_pack_preference: profDraft.season_pack_preference,
+      min_pack_episodes: Math.max(1, Number(profDraft.min_pack_episodes) || 2),
+      reject_terms: split(profDraft.reject_terms_text),
+      require_terms: split(profDraft.require_terms_text),
+      is_default: profDraft.is_default,
+    };
+    try {
+      if (profDraft.id == null) {
+        await api('/api/quality-profiles', { method: 'POST', body: JSON.stringify(body) });
+        notify('Quality profile created');
+      } else {
+        await api(`/api/quality-profiles/${profDraft.id}`, {
+          method: 'PUT',
+          body: JSON.stringify(body),
+        });
+        notify(`Updated profile "${profDraft.name}"`);
+      }
+      setProfDraft(null);
+      await load();
+    } catch (err) {
+      notify((err as Error).message);
+    }
+  };
+
+  const deleteProfile = async (id: number) => {
+    await api(`/api/quality-profiles/${id}`, { method: 'DELETE' });
+    await load();
+    notify('Quality profile deleted');
   };
 
   const toggleAutoApprove = async (u: User) => {
@@ -371,6 +481,40 @@ export default function SettingsPage({ libraries, onLibrariesChanged, notify }: 
               type="number"
               value={String(settings['schedule.show_monitor_interval_minutes'] ?? 360)}
               onChange={(e) => setVal('schedule.show_monitor_interval_minutes', Number(e.target.value))}
+            />
+          </label>
+          <label className="field">
+            Global Season Pack Preference
+            <select
+              value={String(settings['acquisition.season_pack_preference'] || 'prefer_packs')}
+              onChange={(e) => {
+                const v = e.target.value;
+                setVal('acquisition.season_pack_preference', v);
+                setVal('acquisition.season_pack_first', v !== 'episodes_only' && v !== 'prefer_episodes');
+              }}
+            >
+              <option value="prefer_packs">Prefer season packs (fall back to episodes)</option>
+              <option value="only">Season packs only — wait for finished season</option>
+              <option value="packs_only">Season packs only (always)</option>
+              <option value="episodes_only">Individual episodes only</option>
+            </select>
+          </label>
+          <label className="field">
+            Min Missing Episodes for Season Pack
+            <input
+              type="number"
+              min={1}
+              value={String(settings['acquisition.min_pack_episodes'] ?? 2)}
+              onChange={(e) => setVal('acquisition.min_pack_episodes', Math.max(1, Number(e.target.value)))}
+            />
+          </label>
+          <label className="field">
+            Finished-Season Quiet Window (days)
+            <input
+              type="number"
+              min={1}
+              value={String(settings['acquisition.season_pack_quiet_days'] ?? 14)}
+              onChange={(e) => setVal('acquisition.season_pack_quiet_days', Math.max(1, Number(e.target.value)))}
             />
           </label>
         </div>
@@ -648,6 +792,213 @@ export default function SettingsPage({ libraries, onLibrariesChanged, notify }: 
                 {libDraft.id == null ? 'Add Library' : 'Save Changes'}
               </button>
               <button className="btn" onClick={() => setLibDraft(null)}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <div className="card">
+        <div className="page-head" style={{ marginBottom: 12 }}>
+          <h2 style={{ margin: 0 }}>Quality Profiles</h2>
+          <button className="btn btn-primary btn-sm" onClick={openNewProfile}>
+            + Add Profile
+          </button>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>Name</th>
+              <th>Kind</th>
+              <th>Cutoff</th>
+              <th>Season Packs</th>
+              <th>Upgrades</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            {profiles.map((p) => (
+              <tr key={p.id}>
+                <td>
+                  <strong>{p.name}</strong>{' '}
+                  {Boolean(p.is_default) && <span className="badge badge-blue">Default</span>}
+                </td>
+                <td>{p.kind}</td>
+                <td>
+                  <span className="badge badge-ok">{p.cutoff_quality}</span>
+                </td>
+                <td>
+                  {p.kind === 'show' ? (
+                    <span className="badge">
+                      {PACK_PREF_LABELS[p.season_pack_preference] || p.season_pack_preference} (min {p.min_pack_episodes})
+                    </span>
+                  ) : (
+                    '—'
+                  )}
+                </td>
+                <td>{p.upgrade_allowed ? 'Yes' : 'No'}</td>
+                <td>
+                  <div className="row">
+                    <button className="btn btn-sm" onClick={() => openEditProfile(p)}>
+                      Edit
+                    </button>
+                    <button className="btn btn-danger btn-sm" onClick={() => deleteProfile(p.id)}>
+                      Delete
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {profDraft && (
+        <div className="modal-backdrop" onClick={() => setProfDraft(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="page-head" style={{ marginBottom: 12 }}>
+              <h2 style={{ margin: 0 }}>
+                {profDraft.id == null ? 'Add Quality Profile' : `Edit Profile: ${profDraft.name}`}
+              </h2>
+              <button className="btn btn-sm" onClick={() => setProfDraft(null)}>
+                Close
+              </button>
+            </div>
+            <div className="form-grid">
+              <label className="field">
+                Profile Name *
+                <input
+                  value={profDraft.name}
+                  onChange={(e) => setProfDraft({ ...profDraft, name: e.target.value })}
+                />
+              </label>
+              <label className="field">
+                Kind
+                <select
+                  value={profDraft.kind}
+                  onChange={(e) =>
+                    setProfDraft({ ...profDraft, kind: e.target.value as 'movie' | 'show' })
+                  }
+                >
+                  <option value="movie">Movie</option>
+                  <option value="show">TV / Anime</option>
+                </select>
+              </label>
+              <label className="field">
+                Cutoff Quality (stop upgrading here)
+                <select
+                  value={profDraft.cutoff_quality}
+                  onChange={(e) => setProfDraft({ ...profDraft, cutoff_quality: e.target.value })}
+                >
+                  {qualityLadder.map((q) => (
+                    <option key={q} value={q}>
+                      {q}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {profDraft.kind === 'show' && (
+                <>
+                  <label className="field">
+                    Season Pack Preference
+                    <select
+                      value={profDraft.season_pack_preference}
+                      onChange={(e) =>
+                        setProfDraft({ ...profDraft, season_pack_preference: e.target.value })
+                      }
+                    >
+                      <option value="auto">Follow global setting</option>
+                      <option value="prefer_packs">Prefer season packs (fall back to episodes)</option>
+                      <option value="only">Season packs only — wait for finished season</option>
+                      <option value="packs_only">Season packs only (always)</option>
+                      <option value="prefer_episodes">Prefer individual episodes</option>
+                      <option value="episodes_only">Individual episodes only</option>
+                    </select>
+                  </label>
+                  <label className="field">
+                    Min Missing Episodes for Season Pack
+                    <input
+                      type="number"
+                      min={1}
+                      value={profDraft.min_pack_episodes}
+                      onChange={(e) =>
+                        setProfDraft({
+                          ...profDraft,
+                          min_pack_episodes: Math.max(1, Number(e.target.value)),
+                        })
+                      }
+                    />
+                  </label>
+                </>
+              )}
+              <label className="field">
+                Reject Terms (comma-separated)
+                <input
+                  placeholder="CAM, TS, HC"
+                  value={profDraft.reject_terms_text}
+                  onChange={(e) => setProfDraft({ ...profDraft, reject_terms_text: e.target.value })}
+                />
+              </label>
+              <label className="field">
+                Require Terms (comma-separated)
+                <input
+                  value={profDraft.require_terms_text}
+                  onChange={(e) => setProfDraft({ ...profDraft, require_terms_text: e.target.value })}
+                />
+              </label>
+            </div>
+            <div style={{ marginTop: 12 }}>
+              <div className="media-sub" style={{ marginBottom: 6 }}>
+                Allowed Qualities (leave all unchecked to allow any):
+              </div>
+              <div className="row" style={{ gap: 8 }}>
+                {qualityLadder
+                  .slice()
+                  .reverse()
+                  .map((q) => {
+                    const on = profDraft.allowed_qualities.includes(q);
+                    return (
+                      <label key={q} className="row" style={{ fontSize: '0.8rem', gap: 4 }}>
+                        <input
+                          type="checkbox"
+                          checked={on}
+                          onChange={(e) => {
+                            const next = e.target.checked
+                              ? [...profDraft.allowed_qualities, q]
+                              : profDraft.allowed_qualities.filter((x) => x !== q);
+                            setProfDraft({ ...profDraft, allowed_qualities: next });
+                          }}
+                        />
+                        {q}
+                      </label>
+                    );
+                  })}
+              </div>
+            </div>
+            <div className="row" style={{ marginTop: 12 }}>
+              <label className="row" style={{ fontSize: '0.85rem' }}>
+                <input
+                  type="checkbox"
+                  checked={profDraft.upgrade_allowed}
+                  onChange={(e) => setProfDraft({ ...profDraft, upgrade_allowed: e.target.checked })}
+                />
+                Allow upgrades until cutoff
+              </label>
+              <label className="row" style={{ fontSize: '0.85rem' }}>
+                <input
+                  type="checkbox"
+                  checked={profDraft.is_default}
+                  onChange={(e) => setProfDraft({ ...profDraft, is_default: e.target.checked })}
+                />
+                Default for {profDraft.kind}s
+              </label>
+            </div>
+            <div className="row" style={{ marginTop: 16 }}>
+              <button className="btn btn-primary" onClick={saveProfileDraft}>
+                Save Profile
+              </button>
+              <button className="btn" onClick={() => setProfDraft(null)}>
                 Cancel
               </button>
             </div>
