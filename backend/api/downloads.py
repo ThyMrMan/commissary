@@ -11,7 +11,8 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from backend.auth import CurrentUser, require_admin, require_user
-from backend.engine.acquisition import enqueue_candidate, search_and_rank_for_item
+from backend.domain.season_packs import under_active_pack
+from backend.engine.acquisition import active_download_keys, enqueue_candidate, search_and_rank_for_item
 from backend.engine.manual_import import (
     browse_directory,
     list_import_roots,
@@ -181,6 +182,8 @@ async def list_downloads(request: Request, _user: CurrentUser = Depends(require_
                 ctx = {}
             d["matched_title"] = ctx.get("title") or ""
             d["matched_season"] = ctx.get("season_number")
+            d["matched_season_range"] = ctx.get("season_range")
+            d["is_series_pack"] = bool(ctx.get("is_series_pack"))
             d["matched_episode"] = ctx.get("episode_number")
             d["source"] = ctx.get("source") or ""
             rows.append(d)
@@ -194,14 +197,47 @@ async def cancel_download(
     delete_files: bool = Query(True),
     _admin: CurrentUser = Depends(require_admin),
 ):
-    with request.app.state.db.read() as conn:
+    db = request.app.state.db
+    with db.read() as conn:
         row = conn.execute("SELECT * FROM downloads WHERE id = ?", (dl_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Download not found")
     if row["qbit_hash"] and request.app.state.qbit.configured:
         await request.app.state.qbit.remove_torrent(row["qbit_hash"], delete_files=delete_files)
-    with request.app.state.db.write() as conn:
+    try:
+        ctx = json.loads(row["context_json"] or "{}")
+    except ValueError:
+        ctx = {}
+    wids = [int(w) for w in (ctx.get("wishlist_ids") or []) if w is not None]
+    if row["wishlist_id"] is not None and int(row["wishlist_id"]) not in wids:
+        wids.append(int(row["wishlist_id"]))
+    with db.write() as conn:
         conn.execute("DELETE FROM downloads WHERE id = ?", (dl_id,))
+    # Re-open any still-'grabbed' wishlist rows not covered by another active download
+    if wids:
+        remaining_active = active_download_keys(db)
+        with db.write() as conn:
+            for wid in wids:
+                w = conn.execute(
+                    "SELECT id, kind, tmdb_id, season_number, episode_number, status FROM wishlist WHERE id = ?",
+                    (wid,),
+                ).fetchone()
+                if not w or w["status"] != "grabbed":
+                    continue
+                tid = str(w["tmdb_id"])
+                still_covered = (
+                    ("movie", tid) in remaining_active
+                    if w["kind"] == "movie"
+                    else (
+                        ("episode", tid, w["season_number"], w["episode_number"]) in remaining_active
+                        or under_active_pack(int(w["tmdb_id"]), w["season_number"], remaining_active)
+                    )
+                )
+                if not still_covered:
+                    conn.execute(
+                        "UPDATE wishlist SET status='wanted', updated_at=datetime('now') WHERE id = ?",
+                        (wid,),
+                    )
     return {"ok": True}
 
 

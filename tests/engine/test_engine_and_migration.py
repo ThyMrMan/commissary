@@ -17,7 +17,13 @@ from backend.clients.tvdb import TVDBClient
 from backend.config import SettingsStore
 from backend.crypto import CryptoBox
 from backend.db import Database
-from backend.engine.acquisition import is_episode_due, run_rss_sync, run_wishlist_drain
+from backend.engine.acquisition import (
+    active_download_keys,
+    enqueue_candidate,
+    is_episode_due,
+    run_rss_sync,
+    run_wishlist_drain,
+)
 from backend.engine.download_monitor import DownloadMonitor
 from backend.engine.events import EventBus
 from backend.engine.manual_import import preview_manual_import, run_manual_import
@@ -419,4 +425,80 @@ async def test_unaired_episodes_skipped_and_monitored_shows_auto_enqueue(stack):
             db, settings, ProwlarrClient(settings, http=p_http), QBittorrentClient(settings), TMDBClient(settings, db)
         )
         assert drain["searched"] == 0 and prow_calls == []
+
+
+async def test_complete_series_manual_grab_marks_all_seasons_grabbed_and_blocks_duplicates(stack):
+    db, settings, _, _ = stack
+    with db.write() as conn:
+        tv_lib = conn.execute("SELECT id FROM libraries WHERE kind='show' AND series_type='standard'").fetchone()["id"]
+        for s in range(1, 6):
+            for e in (1, 2):
+                conn.execute(
+                    """INSERT INTO wishlist
+                       (kind, tmdb_id, target_library_id, title, year, season_number, episode_number, status)
+                       VALUES ('episode', 1438, ?, 'The Wire', 2002, ?, ?, 'wanted')""",
+                    (tv_lib, s, e),
+                )
+
+    def qbit_handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="Ok.")
+
+    cand = {
+        "title": "The Wire S01-05 COMPLETE BluRay REMUX 1080p AVC DTS-HD MA 5 1-MrO",
+        "download_url": "magnet:?xt=urn:btih:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "indexer": "TorrentLeech",
+        "size_bytes": 566_000_000_000,
+        "quality_label": "Remux-1080p",
+    }
+    ctx = {
+        "source": "manual",
+        "title": "The Wire",
+        "year": 2002,
+        "tmdb_id": 1438,
+        "season_number": None,
+        "target_library_id": tv_lib,
+        "wishlist_ids": [],
+    }
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(qbit_handler)) as q_http:
+        res = await enqueue_candidate(
+            db, settings, QBittorrentClient(settings, http=q_http), cand, scope="season", context=ctx
+        )
+        assert res is not None
+
+    # All 10 wishlisted episodes across Seasons 1-5 are marked 'grabbed'
+    with db.read() as conn:
+        statuses = {
+            r["status"]
+            for r in conn.execute("SELECT status FROM wishlist WHERE tmdb_id=1438").fetchall()
+        }
+        assert statuses == {"grabbed"}
+
+    # active_download_keys covers Seasons 1..5 so wishlist_drain never grabs individual seasons
+    keys = active_download_keys(db)
+    for s in range(1, 6):
+        assert ("season", "1438", s) in keys
+
+    # Even if an episode is still wanted in S03, wishlist_drain skips it while S01-05 is active
+    with db.write() as conn:
+        conn.execute("UPDATE wishlist SET status='wanted' WHERE tmdb_id=1438 AND season_number=3")
+    prow_calls = []
+
+    def prow_handler(req: httpx.Request) -> httpx.Response:
+        prow_calls.append(str(req.url))
+        return httpx.Response(200, json=[])
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(prow_handler)) as p_http,
+        httpx.AsyncClient(transport=httpx.MockTransport(qbit_handler)) as q_http,
+    ):
+        drain = await run_wishlist_drain(
+            db,
+            settings,
+            ProwlarrClient(settings, http=p_http),
+            QBittorrentClient(settings, http=q_http),
+            TMDBClient(settings, db),
+        )
+        assert drain["searched"] == 0 and drain["grabbed"] == 0 and prow_calls == []
+
 

@@ -14,6 +14,7 @@ from backend.config import SettingsStore
 from backend.db import Database
 from backend.domain.episode_numbering import resolve_episode_numbers
 from backend.domain.quality import evaluate_candidate, meets_cutoff
+from backend.domain.release_parse import parse_release
 from backend.domain.season_packs import (
     HOLD_NOTE,
     build_season_pack_requests,
@@ -95,7 +96,7 @@ def is_episode_due(air_date: str | None, *, today: str | None = None) -> bool:
 def active_download_keys(db: Database) -> set[tuple[Any, ...]]:
     with db.read() as conn:
         rows = conn.execute(
-            "SELECT kind, tmdb_id, context_json FROM downloads WHERE status IN ('queued', 'downloading', 'settling', 'importing')"
+            "SELECT kind, tmdb_id, release_title, context_json FROM downloads WHERE status IN ('queued', 'downloading', 'settling', 'importing')"
         ).fetchall()
     keys: set[tuple[Any, ...]] = set()
     for r in rows:
@@ -103,8 +104,19 @@ def active_download_keys(db: Database) -> set[tuple[Any, ...]]:
         tid = str(r["tmdb_id"] or "")
         if r["kind"] == "movie":
             keys.add(("movie", tid))
-        elif r["kind"] == "season" and ctx.get("season_number") is not None:
-            keys.add(("season", tid, int(ctx["season_number"])))
+        elif r["kind"] == "season":
+            parsed = parse_release(r["release_title"] or "")
+            s_range = ctx.get("season_range")
+            if isinstance(s_range, list) and len(s_range) == 2 and s_range[0] is not None and s_range[1] is not None:
+                for s_n in range(int(s_range[0]), int(s_range[1]) + 1):
+                    keys.add(("season", tid, s_n))
+            elif parsed.get("season") is not None and parsed.get("season_end") is not None and parsed["season_end"] >= parsed["season"]:
+                for s_n in range(int(parsed["season"]), int(parsed["season_end"]) + 1):
+                    keys.add(("season", tid, s_n))
+            elif ctx.get("is_series_pack") or parsed.get("is_series_pack") or ctx.get("season_number") is None:
+                keys.add(("series", tid))
+            else:
+                keys.add(("season", tid, int(ctx["season_number"])))
         elif r["kind"] == "episode" and ctx.get("season_number") is not None and ctx.get("episode_number") is not None:
             keys.add(("episode", tid, int(ctx["season_number"]), int(ctx["episode_number"])))
     return keys
@@ -255,7 +267,18 @@ async def enqueue_candidate(
     request_id: int | None = None,
 ) -> dict[str, Any] | None:
     """Send torrent candidate to qBittorrent and persist the download row."""
-    category = str(context.get("qbit_category") or "")
+    ctx = dict(context or {})
+    parsed = parse_release(cand.get("title") or "")
+    if scope == "season":
+        if parsed.get("season") is not None and parsed.get("season_end") is not None and parsed["season_end"] >= parsed["season"]:
+            ctx["season_range"] = [int(parsed["season"]), int(parsed["season_end"])]
+            ctx["is_series_pack"] = True
+        elif parsed.get("is_series_pack") or ctx.get("season_number") is None:
+            ctx["is_series_pack"] = True
+        elif ctx.get("season_number") is None and parsed.get("season") is not None:
+            ctx["season_number"] = int(parsed["season"])
+
+    category = str(ctx.get("qbit_category") or "")
     ratio = float(settings.get("qbittorrent.seed_ratio_goal", 0.0) or 0.0)
     hours = int(settings.get("qbittorrent.seed_time_goal_hours", 0) or 0)
     qhash = await qbit.add_torrent(
@@ -268,6 +291,54 @@ async def enqueue_candidate(
         return None
 
     with db.write() as conn:
+        # Collect explicit + matching wanted/held wishlist rows covered by this grab
+        wids: set[int] = {int(w) for w in (ctx.get("wishlist_ids") or []) if w is not None}
+        if wishlist_id is not None:
+            wids.add(int(wishlist_id))
+        tid = ctx.get("tmdb_id")
+        if tid is not None:
+            if scope == "movie":
+                for r in conn.execute(
+                    "SELECT id FROM wishlist WHERE kind='movie' AND tmdb_id=? AND status IN ('wanted', 'held')",
+                    (int(tid),),
+                ).fetchall():
+                    wids.add(int(r["id"]))
+            elif scope == "episode" and ctx.get("season_number") is not None and ctx.get("episode_number") is not None:
+                for r in conn.execute(
+                    """SELECT id FROM wishlist
+                       WHERE kind='episode' AND tmdb_id=? AND season_number=? AND episode_number=?
+                         AND status IN ('wanted', 'held')""",
+                    (int(tid), int(ctx["season_number"]), int(ctx["episode_number"])),
+                ).fetchall():
+                    wids.add(int(r["id"]))
+            elif scope == "season":
+                s_range = ctx.get("season_range")
+                if isinstance(s_range, list) and len(s_range) == 2:
+                    q_rows = conn.execute(
+                        """SELECT id FROM wishlist
+                           WHERE kind='episode' AND tmdb_id=? AND season_number BETWEEN ? AND ?
+                             AND status IN ('wanted', 'held')""",
+                        (int(tid), int(s_range[0]), int(s_range[1])),
+                    ).fetchall()
+                elif ctx.get("is_series_pack") or ctx.get("season_number") is None:
+                    q_rows = conn.execute(
+                        """SELECT id FROM wishlist
+                           WHERE kind='episode' AND tmdb_id=? AND status IN ('wanted', 'held')""",
+                        (int(tid),),
+                    ).fetchall()
+                else:
+                    q_rows = conn.execute(
+                        """SELECT id FROM wishlist
+                           WHERE kind='episode' AND tmdb_id=? AND season_number=?
+                             AND status IN ('wanted', 'held')""",
+                        (int(tid), int(ctx["season_number"])),
+                    ).fetchall()
+                for r in q_rows:
+                    wids.add(int(r["id"]))
+
+        sorted_wids = sorted(wids)
+        ctx["wishlist_ids"] = sorted_wids
+
         cur = conn.execute(
             """INSERT INTO downloads
                (kind, tmdb_id, target_library_id, wishlist_id, request_id, release_title,
@@ -276,9 +347,9 @@ async def enqueue_candidate(
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'downloading', ?, ?, ?)""",
             (
                 scope,
-                context.get("tmdb_id"),
-                context.get("target_library_id"),
-                wishlist_id,
+                tid,
+                ctx.get("target_library_id"),
+                wishlist_id or (sorted_wids[0] if len(sorted_wids) == 1 else None),
                 request_id,
                 cand["title"],
                 cand.get("indexer") or "",
@@ -288,22 +359,27 @@ async def enqueue_candidate(
                 category,
                 int(cand.get("size_bytes") or 0),
                 cand.get("quality_label") or "",
-                json.dumps(context),
+                json.dumps(ctx),
             ),
         )
         dl_id = int(cur.lastrowid)
-        wids = context.get("wishlist_ids") or ([wishlist_id] if wishlist_id else [])
-        for wid in wids:
+        for wid in sorted_wids:
             conn.execute(
                 "UPDATE wishlist SET status='grabbed', note='', last_searched_at=datetime('now'), updated_at=datetime('now') WHERE id=?",
-                (int(wid),),
+                (wid,),
             )
-    src = context.get("source") or "auto"
-    target_desc = str(context.get("title") or f"tmdb:{context.get('tmdb_id')}")
-    if scope == "episode" and context.get("season_number") is not None and context.get("episode_number") is not None:
-        target_desc += f" S{int(context['season_number']):02d}E{int(context['episode_number']):02d}"
-    elif scope == "season" and context.get("season_number") is not None:
-        target_desc += f" S{int(context['season_number']):02d}"
+    src = ctx.get("source") or "auto"
+    target_desc = str(ctx.get("title") or f"tmdb:{ctx.get('tmdb_id')}")
+    if scope == "episode" and ctx.get("season_number") is not None and ctx.get("episode_number") is not None:
+        target_desc += f" S{int(ctx['season_number']):02d}E{int(ctx['episode_number']):02d}"
+    elif scope == "season":
+        s_range = ctx.get("season_range")
+        if isinstance(s_range, list) and len(s_range) == 2:
+            target_desc += f" S{int(s_range[0]):02d}-S{int(s_range[1]):02d}"
+        elif ctx.get("is_series_pack") or ctx.get("season_number") is None:
+            target_desc += " Complete Series"
+        else:
+            target_desc += f" S{int(ctx['season_number']):02d}"
     logger.info(
         "[%s] Grabbed %s for %r -> %r [%s] via %s (wishlist_ids=%s)",
         src,
@@ -312,7 +388,7 @@ async def enqueue_candidate(
         cand["title"],
         cand.get("quality_label") or "?",
         cand.get("indexer") or "?",
-        wids,
+        sorted_wids,
     )
     return {"id": dl_id, "qbit_hash": qhash, "release_title": cand["title"]}
 

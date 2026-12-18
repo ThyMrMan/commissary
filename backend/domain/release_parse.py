@@ -32,10 +32,10 @@ _WANTED_SPELLED_OUT = 3
 _SXE = re.compile(r"(?<![A-Za-z0-9])S(\d{1,2})[\s._-]*E(\d{1,3})(?:[\s._-]*E(\d{1,3}))?(?![0-9])", re.I)
 _X_FORMAT = re.compile(r"(?<![A-Za-z0-9])(\d{1,2})x(\d{1,3})(?![0-9])", re.I)
 _SEASON_PACK = re.compile(
-    r"(?<![A-Za-z0-9])(?:S(\d{1,2})(?:[\s._-]*-[\s._-]*S?(\d{1,2}))?|Season[\s._-]*(\d{1,2}))(?![\s._-]*E\d)(?![0-9])",
+    r"(?<![A-Za-z0-9])(?:S(\d{1,2})(?:[\s._-]*-[\s._-]*S?(\d{1,2}))?|Seasons?[\s._-]*(\d{1,2})(?:[\s._-]*(?:-|to)[\s._-]*(\d{1,2}))?)(?![\s._-]*E\d)(?![0-9])",
     re.I,
 )
-_COMPLETE_SERIES = re.compile(r"\b(?:complete[\s._-]*series|seasons?[\s._-]*\d+[\s._-]*(?:-|to)[\s._-]*\d+|S01[\s._-]*-[\s._-]*S\d{2})\b", re.I)
+_COMPLETE_SERIES = re.compile(r"\b(?:complete[\s._-]*series|seasons?[\s._-]*\d+[\s._-]*(?:-|to)[\s._-]*\d+|S01[\s._-]*-[\s._-]*S?\d{2})\b", re.I)
 _AIR_DATE = re.compile(r"(?<!\d)((?:19|20)\d{2})[\s._-](\d{2})[\s._-](\d{2})(?!\d)")
 _YEAR_TOKEN = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")
 _YEAR_SUFFIX = re.compile(r"^(.*?\S)[\s.]*\(\s*((?:19|20)\d{2})\s*\)\s*$")
@@ -408,6 +408,7 @@ def parse_release(name: Any) -> dict[str, Any]:
 
     # Season / Episode / Pack / Air Date / Absolute
     season: int | None = None
+    season_end: int | None = None
     episode: int | None = None
     episode_end: int | None = None
     air_date: str | None = None
@@ -434,8 +435,11 @@ def parse_release(name: Any) -> dict[str, Any]:
             if sp:
                 season = int(sp.group(1) or sp.group(3))
                 is_season_pack = True
-                if sp.group(2):
-                    is_series_pack = True
+                end_raw = sp.group(2) or sp.group(4)
+                if end_raw:
+                    season_end = int(end_raw)
+                    if season_end > season:
+                        is_series_pack = True
             else:
                 absolute = fansub_absolute_episode(stem)
                 if absolute is None:
@@ -451,6 +455,7 @@ def parse_release(name: Any) -> dict[str, Any]:
         "clean_title": extract_title(stem),
         "year": year,
         "season": season,
+        "season_end": season_end,
         "episode": episode,
         "episode_end": episode_end,
         "absolute": absolute,

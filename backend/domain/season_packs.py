@@ -65,9 +65,12 @@ def season_finished(
 
 
 def under_active_pack(tmdb_id: int, season_number: int | None, active_keys: Iterable[tuple[Any, ...]]) -> bool:
+    keys = set(active_keys or ())
+    if ("series", str(tmdb_id)) in keys:
+        return True
     if season_number is None:
         return False
-    return ("season", str(tmdb_id), int(season_number)) in set(active_keys or ())
+    return ("season", str(tmdb_id), int(season_number)) in keys
 
 
 def build_season_pack_requests(
@@ -82,8 +85,7 @@ def build_season_pack_requests(
         season = row.get("season_number")
         if season is None or int(season) <= 0:
             continue
-        key = ("season", str(tmdb_id), int(season))
-        if key in active_keys:
+        if ("series", str(tmdb_id)) in active_keys or ("season", str(tmdb_id), int(season)) in active_keys:
             continue
         gkey = (tmdb_id, row.get("target_library_id"), int(season))
         groups.setdefault(gkey, []).append(row)

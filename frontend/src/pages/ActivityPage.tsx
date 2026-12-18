@@ -27,6 +27,8 @@ interface DownloadRow {
   quality_label: string;
   matched_title?: string;
   matched_season?: number | null;
+  matched_season_range?: [number, number] | null;
+  is_series_pack?: boolean;
   matched_episode?: number | null;
   source?: string;
   dest_path?: string;
@@ -149,8 +151,12 @@ export default function ActivityPage({ user, eventTick, notify }: Props) {
                             d.matched_season != null &&
                             d.matched_episode != null
                               ? ` S${String(d.matched_season).padStart(2, '0')}E${String(d.matched_episode).padStart(2, '0')}`
-                              : d.kind === 'season' && d.matched_season != null
-                                ? ` S${String(d.matched_season).padStart(2, '0')}`
+                              : d.kind === 'season'
+                                ? d.matched_season_range && d.matched_season_range.length === 2
+                                  ? ` S${String(d.matched_season_range[0]).padStart(2, '0')}-S${String(d.matched_season_range[1]).padStart(2, '0')}`
+                                  : d.is_series_pack || d.matched_season == null
+                                    ? ' Complete Series'
+                                    : ` S${String(d.matched_season).padStart(2, '0')}`
                                 : ''}
                           </strong>
                           {' · '}
