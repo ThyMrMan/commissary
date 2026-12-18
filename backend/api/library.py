@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +12,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from backend.auth import CurrentUser, require_admin, require_user
-from backend.domain.naming import build_episode_tokens, render_episode_path
+from backend.domain.naming import (
+    build_episode_tokens,
+    build_movie_tokens,
+    render_episode_path,
+    render_movie_path,
+)
 from backend.domain.season_packs import VALID_PACK_PREFS
 
 router = APIRouter(prefix="/api/library", tags=["library"])
@@ -237,6 +243,251 @@ def _compute_show_renames(db, show_id: int) -> list[dict[str, Any]]:
         if str(target) != str(old):
             plan.append({"episode_id": ep["id"], "from": str(old), "to": str(target)})
     return plan
+
+
+class MoveLibraryBody(BaseModel):
+    target_library_id: int
+    move_files: bool = True
+
+
+def _safe_move_file(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.replace(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+        if dst.stat().st_size != src.stat().st_size:
+            dst.unlink(missing_ok=True)
+            raise OSError("Cross-device copy size mismatch") from None
+        src.unlink()
+
+
+def _prune_empty_parents(start: Path, stop_at: Path | None) -> None:
+    cur = start
+    stop = stop_at.resolve() if stop_at else None
+    for _ in range(3):
+        try:
+            if stop and cur.resolve() == stop:
+                break
+            if cur.is_dir() and not any(cur.iterdir()):
+                cur.rmdir()
+                cur = cur.parent
+            else:
+                break
+        except OSError:
+            break
+
+
+@router.get("/movies/{movie_id}")
+async def get_movie_detail(movie_id: int, request: Request, _user: CurrentUser = Depends(require_user)):
+    with request.app.state.db.read() as conn:
+        mv = conn.execute(
+            """SELECT m.*, l.name AS library_name FROM movies m
+               LEFT JOIN libraries l ON l.id = m.library_id WHERE m.id = ?""",
+            (movie_id,),
+        ).fetchone()
+        if not mv:
+            raise HTTPException(status_code=404, detail="Movie not found")
+        ovr = (
+            conn.execute(
+                "SELECT * FROM title_overrides WHERE kind='movie' AND tmdb_id=?",
+                (mv["tmdb_id"],),
+            ).fetchone()
+            if mv["tmdb_id"]
+            else None
+        )
+    return {"movie": dict(mv), "overrides": dict(ovr) if ovr else None}
+
+
+@router.post("/movies/{movie_id}/move")
+async def move_movie_library(
+    movie_id: int,
+    body: MoveLibraryBody,
+    request: Request,
+    _admin: CurrentUser = Depends(require_admin),
+):
+    db = request.app.state.db
+    with db.read() as conn:
+        mv = conn.execute("SELECT * FROM movies WHERE id = ?", (movie_id,)).fetchone()
+        if not mv:
+            raise HTTPException(status_code=404, detail="Movie not found")
+        old_lib = (
+            conn.execute("SELECT * FROM libraries WHERE id = ?", (mv["library_id"],)).fetchone()
+            if mv["library_id"]
+            else None
+        )
+        new_lib = conn.execute("SELECT * FROM libraries WHERE id = ?", (body.target_library_id,)).fetchone()
+        if not new_lib or new_lib["kind"] != "movie":
+            raise HTTPException(status_code=400, detail="Target library must be a movie library")
+
+    moved = 0
+    skipped_missing = 0
+    errors: list[str] = []
+    new_file_path = mv["file_path"]
+
+    if body.move_files and mv["file_path"] and new_lib["root_path"]:
+        src = Path(str(mv["file_path"]))
+        if src.is_file():
+            tokens = build_movie_tokens(
+                title=mv["title"],
+                year=mv["year"],
+                tmdb_id=mv["tmdb_id"],
+                imdb_id=mv["imdb_id"],
+                quality_label=mv["quality_label"] or "",
+                colon_mode=str(new_lib["colon_replacement"] or "smart"),
+            )
+            dst = render_movie_path(
+                str(new_lib["root_path"]),
+                src.suffix or ".mkv",
+                tokens,
+                folder_template=str(new_lib["folder_template"] or ""),
+                file_template=str(new_lib["naming_template"] or ""),
+                colon_mode=str(new_lib["colon_replacement"] or "smart"),
+            )
+            if str(dst) != str(src):
+                try:
+                    _safe_move_file(src, dst)
+                    _prune_empty_parents(src.parent, Path(old_lib["root_path"]) if old_lib and old_lib["root_path"] else None)
+                    new_file_path = str(dst)
+                    moved = 1
+                except OSError as exc:
+                    errors.append(str(exc))
+        else:
+            skipped_missing = 1
+
+    with db.write() as conn:
+        conn.execute(
+            "UPDATE movies SET library_id=?, file_path=?, updated_at=datetime('now') WHERE id=?",
+            (new_lib["id"], new_file_path, movie_id),
+        )
+        if mv["tmdb_id"]:
+            conn.execute(
+                """INSERT INTO title_overrides (kind, tmdb_id, library_id, updated_at)
+                   VALUES ('movie', ?, ?, datetime('now'))
+                   ON CONFLICT(kind, tmdb_id) DO UPDATE SET library_id=excluded.library_id, updated_at=datetime('now')""",
+                (mv["tmdb_id"], new_lib["id"]),
+            )
+
+    plex = request.app.state.plex
+    if old_lib and old_lib["plex_section_key"]:
+        await plex.refresh_section(str(old_lib["plex_section_key"]))
+    if new_lib["plex_section_key"]:
+        await plex.refresh_section(str(new_lib["plex_section_key"]))
+
+    return {
+        "ok": True,
+        "target_library": new_lib["name"],
+        "moved_files": moved,
+        "skipped_missing": skipped_missing,
+        "errors": errors,
+    }
+
+
+@router.post("/shows/{show_id}/move")
+async def move_show_library(
+    show_id: int,
+    body: MoveLibraryBody,
+    request: Request,
+    _admin: CurrentUser = Depends(require_admin),
+):
+    db = request.app.state.db
+    with db.read() as conn:
+        show = conn.execute("SELECT * FROM shows WHERE id = ?", (show_id,)).fetchone()
+        if not show:
+            raise HTTPException(status_code=404, detail="Show not found")
+        old_lib = (
+            conn.execute("SELECT * FROM libraries WHERE id = ?", (show["library_id"],)).fetchone()
+            if show["library_id"]
+            else None
+        )
+        new_lib = conn.execute("SELECT * FROM libraries WHERE id = ?", (body.target_library_id,)).fetchone()
+        if not new_lib or new_lib["kind"] != "show":
+            raise HTTPException(status_code=400, detail="Target library must be a TV/Anime library")
+        eps = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM episodes WHERE show_id=? AND has_file=1 AND file_path IS NOT NULL",
+                (show_id,),
+            ).fetchall()
+        ]
+
+    moved = 0
+    skipped_missing = 0
+    errors: list[str] = []
+    old_root = Path(old_lib["root_path"]) if old_lib and old_lib["root_path"] else None
+
+    if body.move_files and new_lib["root_path"]:
+        for ep in eps:
+            src = Path(str(ep["file_path"]))
+            if not src.is_file():
+                skipped_missing += 1
+                continue
+            tokens = build_episode_tokens(
+                series_title=show["title"],
+                series_year=show["year"],
+                season=int(ep["season_number"]),
+                episode=int(ep["episode_number"]),
+                episode_title=ep.get("title") or "",
+                absolute=ep.get("absolute_number"),
+                air_date=ep.get("air_date") or "",
+                tmdb_id=show["tmdb_id"],
+                tvdb_id=show["tvdb_id"],
+                imdb_id=show["imdb_id"],
+                quality_label=ep.get("quality_label") or "",
+                colon_mode=str(new_lib["colon_replacement"] or "smart"),
+            )
+            dst = render_episode_path(
+                str(new_lib["root_path"]),
+                src.suffix or ".mkv",
+                tokens,
+                folder_template=str(new_lib["folder_template"] or ""),
+                season_template=str(new_lib["season_folder_template"] or ""),
+                file_template=str(new_lib["naming_template"] or ""),
+                series_type=str(new_lib["series_type"] or "standard"),
+                colon_mode=str(new_lib["colon_replacement"] or "smart"),
+            )
+            if str(dst) != str(src):
+                try:
+                    _safe_move_file(src, dst)
+                    _prune_empty_parents(src.parent, old_root)
+                    with db.write() as conn:
+                        conn.execute(
+                            "UPDATE episodes SET file_path=?, updated_at=datetime('now') WHERE id=?",
+                            (str(dst), ep["id"]),
+                        )
+                    moved += 1
+                except OSError as exc:
+                    errors.append(f"{src.name}: {exc}")
+
+    with db.write() as conn:
+        conn.execute(
+            "UPDATE shows SET library_id=?, series_type=?, updated_at=datetime('now') WHERE id=?",
+            (new_lib["id"], new_lib["series_type"], show_id),
+        )
+        if show["tmdb_id"]:
+            conn.execute(
+                """INSERT INTO title_overrides (kind, tmdb_id, library_id, series_type, updated_at)
+                   VALUES ('show', ?, ?, ?, datetime('now'))
+                   ON CONFLICT(kind, tmdb_id) DO UPDATE SET
+                       library_id=excluded.library_id,
+                       series_type=excluded.series_type,
+                       updated_at=datetime('now')""",
+                (show["tmdb_id"], new_lib["id"], new_lib["series_type"]),
+            )
+
+    plex = request.app.state.plex
+    if old_lib and old_lib["plex_section_key"]:
+        await plex.refresh_section(str(old_lib["plex_section_key"]))
+    if new_lib["plex_section_key"]:
+        await plex.refresh_section(str(new_lib["plex_section_key"]))
+
+    return {
+        "ok": True,
+        "target_library": new_lib["name"],
+        "moved_files": moved,
+        "skipped_missing": skipped_missing,
+        "errors": errors,
+    }
 
 
 @router.post("/shows/{show_id}/rename-preview")

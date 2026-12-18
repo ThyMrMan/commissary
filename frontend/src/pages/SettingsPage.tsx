@@ -412,13 +412,15 @@ export default function SettingsPage({ libraries, onLibrariesChanged, notify }: 
                       <span className="badge badge-warn">Not linked</span>
                     )}
                   </td>
-                  <td className="row">
-                    <button className="btn btn-sm" onClick={() => openEditLibrary(l)}>
-                      Edit
-                    </button>
-                    <button className="btn btn-danger btn-sm" onClick={() => deleteLibrary(l.id)}>
-                      Delete
-                    </button>
+                  <td>
+                    <div className="row">
+                      <button className="btn btn-sm" onClick={() => openEditLibrary(l)}>
+                        Edit
+                      </button>
+                      <button className="btn btn-danger btn-sm" onClick={() => deleteLibrary(l.id)}>
+                        Delete
+                      </button>
+                    </div>
                   </td>
                 </tr>
               );

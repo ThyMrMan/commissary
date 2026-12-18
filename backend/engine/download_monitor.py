@@ -229,6 +229,7 @@ class DownloadMonitor:
                 existing_quality=mv["quality_label"] if mv and mv["has_file"] else None,
                 want_titles=ctx.get("want_titles"),
                 locked=bool(mv["import_locked"]) if mv else False,
+                force=bool(ctx.get("force_replace")),
             )
             res = execute_import(plan, mode=mode, min_free_gb=min_free)
             if not res["ok"]:
@@ -277,6 +278,7 @@ class DownloadMonitor:
                     existing_quality=ep["quality_label"] if ep and ep["has_file"] else None,
                     want_titles=ctx.get("want_titles") or [show["title"]],
                     locked=bool(show.get("import_locked")),
+                    force=bool(ctx.get("force_replace")),
                 )
                 res = execute_import(plan, mode=mode, min_free_gb=min_free)
                 if res["ok"]:

@@ -129,3 +129,44 @@ def test_overrides_libraries_and_migration_upload(client: TestClient, tmp_path: 
         )
     assert up.status_code == 200
     assert up.json()["imported"]["wishlist"] == 1
+
+
+def test_move_show_between_tv_and_anime_libraries(client: TestClient, tmp_path: Path):
+    client.post("/api/auth/setup", json={"username": "admin", "password": "password123"})
+    db = client.app.state.db
+    tv_root = tmp_path / "media" / "tv"
+    anime_root = tmp_path / "media" / "anime"
+    ep_src = tv_root / "Bleach (2004)" / "Season 01" / "Bleach - S01E01.mkv"
+    ep_src.parent.mkdir(parents=True)
+    ep_src.write_bytes(b"anime episode bytes" * 50)
+
+    with db.write() as conn:
+        tv_id = conn.execute("SELECT id FROM libraries WHERE series_type='standard' AND kind='show'").fetchone()["id"]
+        anime_id = conn.execute("SELECT id FROM libraries WHERE series_type='anime' AND kind='show'").fetchone()["id"]
+        conn.execute("UPDATE libraries SET root_path=? WHERE id=?", (str(tv_root), tv_id))
+        conn.execute("UPDATE libraries SET root_path=? WHERE id=?", (str(anime_root), anime_id))
+        cur = conn.execute(
+            "INSERT INTO shows (tmdb_id, tvdb_id, library_id, title, year, series_type) VALUES (30984, 74796, ?, 'Bleach', 2004, 'standard')",
+            (tv_id,),
+        )
+        show_id = int(cur.lastrowid)
+        conn.execute(
+            "INSERT INTO episodes (show_id, season_number, episode_number, absolute_number, title, has_file, file_path, quality_label) VALUES (?, 1, 1, 1, 'The Day I Became a Shinigami', 1, ?, 'WEBDL-1080p')",
+            (show_id, str(ep_src)),
+        )
+
+    res = client.post(
+        f"/api/library/shows/{show_id}/move",
+        json={"target_library_id": anime_id, "move_files": True},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["moved_files"] == 1 and body["target_library"] == "Anime"
+    assert not ep_src.exists()
+    moved_files = list(anime_root.rglob("*.mkv"))
+    assert len(moved_files) == 1 and "S01E01 - 001" in moved_files[0].name
+
+    detail = client.get(f"/api/library/shows/{show_id}").json()
+    assert detail["show"]["library_id"] == anime_id
+    assert detail["show"]["series_type"] == "anime"
+

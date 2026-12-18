@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react';
 import { api, type Library, type User } from '../api';
+import ReleaseSearchModal, { type ReleaseSearchTarget } from '../components/ReleaseSearchModal';
 
 interface MediaRequest {
   id: number;
+  user_id: number;
   kind: 'movie' | 'show';
   tmdb_id: number;
   title: string;
@@ -27,6 +29,7 @@ interface Props {
 export default function RequestsPage({ user, libraries, eventTick, notify }: Props) {
   const [rows, setRows] = useState<MediaRequest[]>([]);
   const [libChoice, setLibChoice] = useState<Record<number, number>>({});
+  const [searchTarget, setSearchTarget] = useState<ReleaseSearchTarget | null>(null);
 
   const load = async () => {
     const res = await api<{ requests: MediaRequest[] }>('/api/requests');
@@ -60,6 +63,12 @@ export default function RequestsPage({ user, libraries, eventTick, notify }: Pro
     await load();
   };
 
+  const remove = async (r: MediaRequest) => {
+    await api(`/api/requests/${r.id}`, { method: 'DELETE' });
+    notify(`Removed request for ${r.title}`);
+    await load();
+  };
+
   const badgeClass = (s: string) =>
     s === 'available'
       ? 'badge-ok'
@@ -88,7 +97,7 @@ export default function RequestsPage({ user, libraries, eventTick, notify }: Pro
                 <th>Requested By</th>
                 <th>Library</th>
                 <th>Status</th>
-                {user.is_admin && <th>Actions</th>}
+                <th>Actions</th>
               </tr>
             </thead>
             <tbody>
@@ -127,9 +136,9 @@ export default function RequestsPage({ user, libraries, eventTick, notify }: Pro
                   <td>
                     <span className={`badge ${badgeClass(r.status)}`}>{r.status}</span>
                   </td>
-                  {user.is_admin && (
-                    <td className="row">
-                      {r.status === 'pending' && (
+                  <td>
+                    <div className="row">
+                      {user.is_admin && r.status === 'pending' && (
                         <>
                           <button className="btn btn-primary btn-sm" onClick={() => approve(r)}>
                             Approve
@@ -139,14 +148,42 @@ export default function RequestsPage({ user, libraries, eventTick, notify }: Pro
                           </button>
                         </>
                       )}
-                    </td>
-                  )}
+                      {user.is_admin && r.status === 'approved' && (
+                        <button
+                          className="btn btn-sm"
+                          onClick={() =>
+                            setSearchTarget({
+                              scope: r.kind === 'movie' ? 'movie' : 'season',
+                              tmdb_id: r.tmdb_id,
+                              title: r.title,
+                              year: r.year,
+                              season_number: r.kind === 'show' ? r.seasons[0] || 1 : null,
+                              target_library_id: r.target_library_id ?? null,
+                            })
+                          }
+                        >
+                          Search Releases
+                        </button>
+                      )}
+                      {(user.is_admin || r.user_id === user.id) && (
+                        <button className="btn btn-danger btn-sm" onClick={() => remove(r)}>
+                          Remove
+                        </button>
+                      )}
+                    </div>
+                  </td>
                 </tr>
               ))}
             </tbody>
           </table>
         )}
       </div>
+
+      <ReleaseSearchModal
+        target={searchTarget}
+        onClose={() => setSearchTarget(null)}
+        notify={notify}
+      />
     </div>
   );
 }
