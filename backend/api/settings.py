@@ -126,6 +126,8 @@ async def get_libraries(request: Request, _user: CurrentUser = Depends(require_u
 async def create_library(
     body: LibraryBody, request: Request, _admin: CurrentUser = Depends(require_admin)
 ):
+    if request.app.state.plex.configured and not body.plex_section_key.strip():
+        raise HTTPException(status_code=400, detail="Plex section is required to link and sync this library")
     with request.app.state.db.write() as conn:
         if body.is_default:
             conn.execute("UPDATE libraries SET is_default = 0 WHERE kind = ?", (body.kind,))
@@ -162,6 +164,8 @@ async def create_library(
 async def update_library(
     lib_id: int, body: LibraryBody, request: Request, _admin: CurrentUser = Depends(require_admin)
 ):
+    if request.app.state.plex.configured and not body.plex_section_key.strip():
+        raise HTTPException(status_code=400, detail="Plex section is required to link and sync this library")
     with request.app.state.db.write() as conn:
         if body.is_default:
             conn.execute("UPDATE libraries SET is_default = 0 WHERE kind = ?", (body.kind,))
