@@ -262,6 +262,7 @@ def test_update_leaves_a_quiet_difference_alone(lib):
 
 def test_off_writes_nothing_and_the_finding_stays(lib):
     lib.config.values[tag_fill.SETTING] = 'off'
+    lib.config.values['repair.jobs.library_retag'] = {'enabled': True}
     observe(lib)
 
     assert drain(lib)['files'] == 0
@@ -402,10 +403,23 @@ def test_a_file_that_just_changed_is_left_alone(lib):
 
 
 def test_a_file_another_writer_holds_is_left_alone(lib):
+    import threading
     from core.metadata.common import get_file_lock
-    lock = get_file_lock(str(lib.path))
-    with lock:
+    held, done = threading.Event(), threading.Event()
+
+    def writer():   # another thread: the lock is reentrant within one
+        with get_file_lock(str(lib.path)):
+            held.set()
+            done.wait(5)
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    held.wait(5)
+    try:
         _left_alone(lib, 'in_progress')
+    finally:
+        done.set()
+        thread.join(5)
 
 
 @pytest.mark.parametrize('key', ['soulseek.download_path', 'import.staging_path',
@@ -749,3 +763,22 @@ def test_an_unknown_edition_writes_no_number():
               'genre': 'missing', 'edition': 'unknown'}
     assert tag_fill._check_fields(checks, 'fill') == ['genre']
     assert 'track_number' in tag_fill._check_fields({**checks, 'edition': 'correct'}, 'fill')
+
+
+# ── #2576: Re-tag switched off ───────────────────────────────────────────────
+
+def test_retag_off_and_fill_off_files_nothing(lib):
+    """the reporter dismissed the Re-tag results and switched the job off,
+    and new ones kept coming: the scan filed them whatever the switch said"""
+    lib.config.values[tag_fill.SETTING] = 'off'
+    observe(lib)
+    assert findings(lib) == []
+
+
+def test_retag_off_keeps_only_what_fill_writes_and_fill_closes_it(lib):
+    observe(lib)
+    found = findings(lib)
+    assert found and all(f['status'] == 'pending' for f in found)
+    drain(lib)
+    assert tags(lib).get('genre')
+    assert [f for f in findings(lib) if f['status'] == 'pending'] == []

@@ -38,6 +38,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from core.discovery.explain import explanation
+from core.matching.artist_credit import split_names
 from utils.logging_config import get_logger
 
 logger = get_logger("personalized.daily_mixes")
@@ -131,11 +132,6 @@ def _artist_of(track: dict) -> str:
     return first.get("name", "") if isinstance(first, dict) else str(first or "")
 
 
-def _album_of(track: dict) -> str:
-    album = track.get("album")
-    return album.get("name", "") if isinstance(album, dict) else str(album or "")
-
-
 def is_filler(title: Any, duration_ms: Any) -> bool:
     """too short to be a song, or a short skit/intro"""
     try:
@@ -147,20 +143,14 @@ def is_filler(title: Any, duration_ms: Any) -> bool:
     return bool(_SKIT.search(str(title or ""))) and 0 < ms < 120_000
 
 
-_HOLIDAY = ("christmas", "xmas", "x-mas", "navidad", "noel", "jingle", "santa", "holiday")
-
-
 def in_season(track: dict, today: date) -> bool:
-    """a christmas song is for november and december"""
-    if today.month in (11, 12):
-        return True
-    text = f"{track.get('name', '')} {_album_of(track)}".lower()
-    return not any(word in text for word in _HOLIDAY)
+    """a holiday song plays only in its season (#2332, core/holiday_music.py:
+    the dates, always or never, and the hand flags are the user's)"""
+    from core.holiday_music import policy
+    return policy(today=today).keep(track)
 
 
 # ── seeds (pure) ──────────────────────────────────────────────────────────
-
-_CREDIT_SPLIT = re.compile(r"\s*(?:,|&| x | feat\.? | ft\.? | with | and )\s*", re.I)
 
 
 def fold_credit_seeds(seeds: Sequence[dict], owned: Set[str]) -> List[dict]:
@@ -175,7 +165,7 @@ def fold_credit_seeds(seeds: Sequence[dict], owned: Set[str]) -> List[dict]:
             continue
         key = _norm(name)
         if key not in owned:
-            for part in _CREDIT_SPLIT.split(name):
+            for part in split_names(name):
                 if _norm(part) in owned:
                     name, key = part.strip(), _norm(part)
                     break
@@ -593,7 +583,7 @@ def _session_plays(database, owner: int, names: Set[str],
         if raw not in resolved:
             hit = raw if raw in names else None
             if hit is None and raw not in owned:
-                for part in _CREDIT_SPLIT.split(raw):
+                for part in split_names(raw):
                     if _norm(part) in names:
                         hit = _norm(part)
                         break
@@ -887,7 +877,7 @@ def generate_daily_mixes(database, profile_id: int = 1, *,
     # similar artists too
     wanted = []
     for s in seeds:
-        for part in [s['name'], *_CREDIT_SPLIT.split(str(s['name']))]:
+        for part in [s['name'], *split_names(str(s['name']))]:
             if _norm(part) and _norm(part) not in wanted:
                 wanted.append(_norm(part))
     spelling: Dict[str, str] = {}
@@ -951,7 +941,9 @@ def generate_daily_mixes(database, profile_id: int = 1, *,
     pool = _discovery_tracks_for(
         database, sorted({n for names in flavour_names for n in names}), profile_id,
         owned=owned)
-    pool = {a: [t for t in rows if in_season(t, today) and not blocked.blocks_work(t)]
+    # discovery tracks also skip a blocked genre (your own tracks never do)
+    blocked.prime(t.get('artist_name') or a for a, rows in pool.items() for t in rows)
+    pool = {a: [t for t in rows if in_season(t, today) and not blocked.hides(t)]
             for a, rows in pool.items()}
 
     for i, cluster in enumerate(clusters, start=1):

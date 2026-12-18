@@ -20,7 +20,7 @@ from utils.logging_config import get_logger
 logger = get_logger("stats.year_extras")
 
 PLAYLIST_SIZES = (50, 100)
-SOUNDTRACK_TRACKS = 3
+SOUNDTRACK_TRACKS = 6
 BANNER_KEY = 'year_banner_dismissed'
 NOTIFIED_KEY = 'year_banner_notified'
 
@@ -217,7 +217,7 @@ def soundtrack_rows(database, tracks: List[Dict[str, Any]], image_url_fixer,
                 """
                 SELECT t.id, t.title, COALESCE(NULLIF(t.track_artist, ''), ar.name), al.title,
                        f.path, f.bitrate, COALESCE(ar.canonical_artist_id, ar.id), t.album_id,
-                       al.image_url, t.duration
+                       al.image_url, t.duration, t.bpm
                 FROM lib2_tracks t
                 JOIN lib2_albums al ON al.id = t.album_id
                 JOIN lib2_artists ar ON ar.id = al.primary_artist_id
@@ -234,10 +234,17 @@ def soundtrack_rows(database, tracks: List[Dict[str, Any]], image_url_fixer,
             duration = row[9] or track.get('duration_ms') or 0
             out.append({
                 'id': row[0], 'title': row[1], 'artist': row[2], 'album': row[3],
+                # typed ids (#2483): /api/library/play streams a file it can't
+                # open through the media server by the server's own id for
+                # lib2_track_id. a bare id was taken for a server id and every
+                # song of a navidrome or plex library failed to play
+                'lib2_track_id': row[0], 'lib2_album_id': row[7], 'lib2_artist_id': row[6],
                 'file_path': row[4], 'bitrate': row[5], 'artist_id': row[6], 'album_id': row[7],
                 'image_url': image_url_fixer(row[8]) if row[8] else None,
                 'duration_ms': duration, 'plays': track.get('plays', 0),
                 'start_ms': soundtrack_start_ms(duration),
+                # the tagged tempo: the story's video cuts on its beat
+                'bpm': float(row[10]) if row[10] else None,
             })
     except Exception as e:  # noqa: BLE001 - no soundtrack is a quiet story, not an error
         logger.debug("year soundtrack lookup failed: %s", e)

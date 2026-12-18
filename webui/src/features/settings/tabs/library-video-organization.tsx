@@ -27,6 +27,7 @@ import {
   Card,
   Mark,
   More,
+  Note,
   NumberField,
   OrderList,
   Row,
@@ -45,18 +46,29 @@ import {
   EPISODE_EG,
   MISSING_SUBS_JOB,
   MOVIE_EG,
+  RESOLUTION_KEYS,
   SUBCHAIN_NETWORK_IDS,
   YOUTUBE_EG,
+  WHISPER_ORDER,
+  episodeMinutes,
+  etaWords,
   jobLine,
   renderTemplate,
+  resLabelField,
   subchainMeta,
   useVideoOrganization,
   videoOrganization,
   whisperBytes,
+  withResolutionLabel,
+  type WhisperStatus,
 } from './video-organization';
 
 /** the text fields that save when left (the browser's change event) */
 const SAVED_WHEN_LEFT: Record<string, true> = {
+  'vo-res-label-2160p': true,
+  'vo-res-label-1080p': true,
+  'vo-res-label-720p': true,
+  'vo-res-label-480p': true,
   'vo-movie-template': true,
   'vo-episode-template': true,
   'vo-anime-episode-template': true,
@@ -70,6 +82,7 @@ const SAVED_WHEN_LEFT: Record<string, true> = {
   'vo-sub-upgrade-delta': true,
   'vo-sub-worker-interval': true,
   'vo-sub-worker-batch': true,
+  'vo-ai-wait': true,
 };
 
 const save = (key: string, value: string | boolean) =>
@@ -206,7 +219,13 @@ function useExamples() {
   const { form, loads } = useVideoOrganization();
   const colons = String(form.colon_replacement || 'delete');
   const example = (field: string, placeholder: string, eg: Record<string, string>, ext: string) =>
-    loads ? renderTemplate(String(form[field] || '') || placeholder, eg, colons) + ext : null;
+    loads
+      ? renderTemplate(
+          String(form[field] || '') || placeholder,
+          withResolutionLabel(eg, form),
+          colons,
+        ) + ext
+      : null;
   return {
     movie: example('movie_template', MOVIE_PH, MOVIE_EG, '.mkv'),
     episode: example('episode_template', EPISODE_PH, EPISODE_EG, '.mkv'),
@@ -217,7 +236,7 @@ function useExamples() {
           String(form.anime_episode_template || '') ||
             String(form.episode_template || '') ||
             EPISODE_PH,
-          ANIME_EG,
+          withResolutionLabel(ANIME_EG, form),
           colons,
         ) + '.mkv'
       : null,
@@ -369,7 +388,69 @@ export function VideoNaming() {
           }
         />
       </Card>
+      <ResolutionLabels />
     </VoBlock>
+  );
+}
+
+/** #2466: what $resolution says, per resolution, with the movie template's
+ *  result for each one as you type */
+function ResolutionLabels() {
+  const { form, loads } = useVideoOrganization();
+  const colons = String(form.colon_replacement || 'delete');
+  const tmpl = String(form.movie_template || '') || MOVIE_PH;
+  const usesIt = /\$\{?resolution\b/.test(tmpl);
+  return (
+    <>
+      <SectionLabel
+        title="Resolution labels"
+        hint="What $resolution says in your templates. Leave one empty to keep it as is"
+      />
+      <Card>
+        {RESOLUTION_KEYS.map((key) => (
+          <ResolutionLabel
+            key={key}
+            res={key}
+            preview={
+              loads && usesIt
+                ? renderTemplate(
+                    tmpl,
+                    withResolutionLabel({ ...MOVIE_EG, resolution: key }, form),
+                    colons,
+                  )
+                    .split('/')
+                    .pop() + '.mkv'
+                : null
+            }
+          />
+        ))}
+        {usesIt ? null : (
+          <Note info>
+            Your movie template doesn&apos;t use $resolution, so these change nothing there yet. Add
+            it like <code>$title ($year) [$resolution]</code>. Mass Rename brings files you have in
+            line.
+          </Note>
+        )}
+      </Card>
+    </>
+  );
+}
+
+function ResolutionLabel({ res, preview }: { res: string; preview: string | null }) {
+  const f = useField(resLabelField(res));
+  return (
+    <Row
+      label={res === '480p' ? 'SD (480p, 576p)' : res}
+      htmlFor={`vo-res-label-${res}`}
+      help={preview ? `Example: ${preview}` : undefined}
+    >
+      <TextField
+        id={`vo-res-label-${res}`}
+        placeholder={res}
+        value={f.value}
+        onChange={(event) => f.onChange(event.target.value)}
+      />
+    </Row>
   );
 }
 
@@ -398,6 +479,12 @@ export function VideoImport() {
           />
         </Row>
         <Check
+          id="vo-hardlinks"
+          field="torrent_hardlinks"
+          label="Hardlink torrents instead of copying"
+          help="A torrent keeps seeding the same file your library plays, so it doesn't take the disk twice. Needs the download and library folders on the same drive; a copy is made when they aren't."
+        />
+        <Check
           id="vo-verify"
           field="verify_with_ffprobe"
           label="Verify with ffprobe"
@@ -422,8 +509,9 @@ export function VideoImport() {
           help="Replaced copies, cleaned-up YouTube episodes and dismissed imports go to a recycle folder instead of being deleted."
           more={
             <>
-              An <code>ss_recycle</code> folder inside the library: a safety net if something is
-              replaced by mistake. Copies are kept for torrents.
+              A hidden <code>.ss_recycle</code> folder inside the library (Plex, Jellyfin and
+              Navidrome are told to skip it): a safety net if something is replaced by mistake.
+              Copies are kept for torrents.
             </>
           }
         />
@@ -450,13 +538,13 @@ export function VideoImport() {
           off={!recycle}
           label="Recycle folder"
           htmlFor="vo-recycle-path"
-          help="Optional. One folder for everything; keep it on the same drive as your libraries so moves are instant. Empty uses an ss_recycle folder per library."
+          help="Optional. One folder for everything; keep it on the same drive as your libraries so moves are instant, and outside any folder your media server scans. Empty uses a hidden .ss_recycle folder per library."
         >
           <TextField
             full
             mono
             id="vo-recycle-path"
-            placeholder="empty: ss_recycle inside each library"
+            placeholder="empty: .ss_recycle inside each library"
             value={recyclePath.value}
             onChange={(event) => recyclePath.onChange(event.target.value)}
           />
@@ -573,7 +661,12 @@ export function YoutubeFollowCount() {
  *  pinned last while it is on, downloaded and has its engine */
 function SubtitleChain() {
   const { order, whisper, loads } = useVideoOrganization();
-  const whisperOn = !!(whisper && whisper.enabled && whisper.downloaded && whisper.engine);
+  const whisperOn = !!(
+    whisper &&
+    whisper.enabled &&
+    (whisper.installed?.length || whisper.downloaded) &&
+    whisper.engine
+  );
   const name = (id: string) => subchainMeta(id).name;
   const mark = (id: string) => (
     <Mark icon={id === 'embedded' ? 'box' : id === 'whisper' ? 'wave' : 'news'} size="sm" />
@@ -606,7 +699,9 @@ function SubtitleChain() {
                   {mark('whisper')}
                   <span>
                     <b>{name('whisper')}</b>
-                    <StatusWords tone="ok">Last resort, always tried last</StatusWords>
+                    <StatusWords tone="ok">
+                      Last resort, after the wait, on its own queue
+                    </StatusWords>
                   </span>
                 </div>
               ) : null}
@@ -623,70 +718,100 @@ function SubtitleChain() {
   );
 }
 
-/** Whisper: the model, its download, and the switch that needs both */
+/** AI subtitles: this server's hardware, the models (several can be
+ *  installed), the quick test, the switch, and the queue */
 function Whisper() {
-  const { whisper: st, form, whisperError, status } = useVideoOrganization();
+  const { whisper: st, form, whisperError, status, ai } = useVideoOrganization();
   const busy = status === 'loading' || status === 'failed';
   const picked = String(form.whisper_model || '');
   const dl = st?.download || {};
   const downloading = dl.state === 'downloading';
-  // "ready": downloaded, for the model the settings name now
-  const pickedReady = !!st?.downloaded && picked === st?.model;
-  const usable = pickedReady && !!st?.engine;
+  const installed = st?.installed ?? (st?.downloaded && st?.model ? [st.model] : []);
+  const pickedReady = installed.includes(picked);
+  const usable = installed.length > 0 && !!st?.engine;
+  const meta = st?.models?.[picked];
   const pct =
     downloading && (dl.total_bytes || 0) > 0
       ? Math.round(((dl.downloaded_bytes || 0) / (dl.total_bytes || 1)) * 100)
       : 0;
+  const testing = ai?.bench?.running || null;
 
-  let button = 'Download model';
+  let button = 'Install model';
   let buttonOff = false;
   if (st) {
     if (downloading) {
-      button = `Downloading ${dl.model || picked}… ${pct}%`;
+      button = `Installing ${dl.model || picked}… ${pct}%`;
       buttonOff = true;
     } else if (pickedReady) {
-      button = `${picked} downloaded`;
+      button = `${picked} installed`;
       buttonOff = true;
-    } else button = `Download ${picked} model`;
+    } else
+      button = `Install ${picked}${meta?.size_bytes ? ` (${whisperBytes(meta.size_bytes)})` : ''}`;
   }
 
   let statusText = '';
   if (st) {
     const bits: string[] = [];
-    if (st.downloaded)
+    if (installed.length)
       bits.push(
-        `Downloaded: ${st.model} (${whisperBytes(st.size_bytes)})${st.downloaded_at ? ` on ${String(st.downloaded_at).slice(0, 10)}` : ''}.`,
+        `Installed: ${installed
+          .map((n) => {
+            const m = st.models?.[n];
+            return `${n} (${whisperBytes(m?.disk_bytes || m?.size_bytes)})`;
+          })
+          .join(', ')}.`,
       );
-    else bits.push('No model downloaded yet.');
-    if (st.disk_model && st.disk_model !== picked)
-      bits.push(`Note: ${st.disk_model} is on disk; downloading ${picked} replaces it.`);
+    else bits.push('No model installed yet.');
+    const speed = meta?.bench?.speed;
+    if (pickedReady && speed)
+      bits.push(
+        `Quick test: ${speed}x real time on the ${meta?.bench?.device === 'cuda' ? 'graphics card' : 'CPU'}, ${episodeMinutes(speed)}.`,
+      );
     if (!st.engine)
       bits.push(
-        `Transcription engine missing on the server: ${st.engine_hint || 'install faster-whisper'}.`,
+        `The transcription engine is missing on the server: ${st.engine_hint || 'install faster-whisper'}.`,
       );
     statusText = bits.join(' ');
   }
+  const order = WHISPER_ORDER.filter((n) => !st?.models || st.models[n]);
   const option = (value: string) => {
-    const meta = st?.models?.[value];
-    return { value, label: meta ? `${meta.label}: ${meta.blurb}` : value };
+    const m = st?.models?.[value];
+    const tags = [
+      installed.includes(value) ? 'installed' : '',
+      st?.recommended === value ? 'suggested here' : '',
+    ].filter(Boolean);
+    return {
+      value,
+      label: m ? `${m.label}: ${m.blurb}${tags.length ? ` (${tags.join(', ')})` : ''}` : value,
+    };
   };
+  const hw = st?.hardware;
+  const pack = st?.gpu_pack;
+  const jobs = ai?.jobs ?? [];
+  const running = jobs.find((j) => j.state === 'running');
+  const waiting = jobs.filter((j) => j.state !== 'running').length;
 
   return (
     <>
       <Row
         wide
-        label="Local transcription (Whisper)"
+        label="AI subtitles"
         htmlFor="vo-whisper-model"
-        help="The last resort when no provider has subtitles: this server transcribes the video's own audio. No key, no quota, offline after the one-time model download."
-        more="It runs in the background subtitle worker (a 45-minute episode takes roughly 10 to 20 minutes on a typical CPU). It needs the faster-whisper Python package on the server. The model you pick is saved when it is downloaded."
+        help="When no provider has subtitles, this server listens to the video's own audio and writes them. No key, no quota, nothing leaves the server."
+        more="The files are named Movie.ai.en.srt so Plex, Jellyfin, Emby and Kodi still read them as English, and SoulSync replaces them with the first real subtitle that turns up. Bigger models are slower and better. Several can be installed; the one picked here is used."
       >
+        <div className={s.fieldNote} id="vo-ai-hardware">
+          {hw?.summary
+            ? `This server: ${hw.summary}.${st?.recommended ? ` Suggested model: ${st.recommended}.` : ''}${hw.cuda_problem && hw.gpu ? ` The graphics card can't be used: ${hw.cuda_problem}.` : ''}`
+            : ''}
+        </div>
         <div className={s.whisperLine}>
           <Select
             id="vo-whisper-model"
-            aria-label="Whisper model"
+            aria-label="AI subtitle model"
             value={picked}
-            onChange={(event) => videoOrganization.edit({ whisper_model: event.target.value })}
-            options={[option('tiny'), option('base'), option('small')]}
+            onChange={(event) => videoOrganization.pickModel(event.target.value)}
+            options={order.map(option)}
           />
           <Btn
             small
@@ -697,6 +822,42 @@ function Whisper() {
           >
             {button}
           </Btn>
+          {downloading ? (
+            <Btn
+              small
+              kind="ghost"
+              icon="x"
+              id="vo-whisper-cancel"
+              onClick={() => void videoOrganization.cancelDownload()}
+            >
+              Cancel
+            </Btn>
+          ) : null}
+          {pickedReady && !downloading ? (
+            <>
+              <Btn
+                small
+                kind="ghost"
+                icon="refresh"
+                id="vo-ai-bench"
+                busy={testing === picked}
+                disabled={busy || !!testing || !st?.engine}
+                onClick={() => void videoOrganization.bench(picked)}
+              >
+                {testing === picked ? 'Testing…' : 'Quick test'}
+              </Btn>
+              <Btn
+                small
+                kind="ghost"
+                icon="x"
+                id="vo-ai-remove"
+                disabled={busy}
+                onClick={() => void videoOrganization.removeModel(picked)}
+              >
+                Remove
+              </Btn>
+            </>
+          ) : null}
         </div>
         <div className={s.progress} id="vo-whisper-progress" hidden={!downloading}>
           <div
@@ -714,24 +875,85 @@ function Whisper() {
       </Row>
       <Row
         sub
-        label="Enable local transcription"
+        label="Make subtitles with AI when none can be found"
         htmlFor="vo-whisper-enabled"
         off={!!st && !usable}
         help={
           st && !usable
-            ? 'Download a model first (and install faster-whisper on the server).'
-            : 'Whisper is pinned last in the chain while this is on.'
+            ? 'Install a model first (and the transcription engine on the server).'
+            : 'For a wanted language that no provider has, after the wait below. You can always make them by hand in the player or on a title.'
         }
       >
         <Switch
           id="vo-whisper-enabled"
           checked={!!form.whisper_enabled}
-          // off until the picked model is downloaded and the engine is there;
-          // never switched off here, so a later save keeps what was asked for
+          // off until a model is installed and the engine is there; never
+          // switched off here, so a later save keeps what was asked for
           disabled={busy || (!!st && !usable)}
           onChange={(event) => void videoOrganization.toggleWhisper(event.target.checked)}
         />
       </Row>
+      <Row
+        sub
+        field
+        label="Wait for real subtitles first"
+        htmlFor="vo-ai-wait"
+        help="Hours a new title waits for a real subtitle before AI makes one."
+      >
+        <Num id="vo-ai-wait" field="ai_subs_wait_hours" min="0" max="720" unit="hours" />
+      </Row>
+      <Check
+        sub
+        id="vo-ai-pause"
+        field="ai_subs_pause_while_watching"
+        label="Wait while someone is watching"
+        help="Background AI work pauses so playback keeps the CPU. Subtitles someone asked for keep going, and a graphics card never waits."
+      />
+      <Row
+        sub
+        label="Run it on"
+        htmlFor="vo-ai-device"
+        help={
+          hw?.cuda
+            ? `${hw.gpu || 'An NVIDIA card'} found.`
+            : pack?.offer
+              ? `${hw?.gpu || 'An NVIDIA card'} is visible, but the libraries to use it aren't installed, so the CPU does the work.`
+              : 'No usable NVIDIA card found.'
+        }
+        more="An NVIDIA graphics card makes AI subtitles and Whisper lyrics many times faster than the CPU. It needs NVIDIA's CUDA libraries, which the standard image leaves out because they are about 2 GB. When a card is visible without them, Add GPU support downloads them once, next to the models. Any other card, or none, uses the CPU."
+      >
+        <Select
+          id="vo-ai-device"
+          aria-label="Where AI subtitles run"
+          value={String(form.whisper_device || 'auto')}
+          onChange={(event) => save('whisper_device', event.target.value)}
+          options={[
+            { value: 'auto', label: 'The graphics card when there is one' },
+            { value: 'cpu', label: 'The CPU only' },
+            { value: 'cuda', label: 'The NVIDIA graphics card' },
+          ]}
+        />
+        <GpuPack pack={pack} />
+      </Row>
+      <div className={s.fieldNote} id="vo-ai-queue" hidden={!jobs.length}>
+        {running
+          ? `Making ${running.language} subtitles now: ${Math.round((running.progress || 0) * 100)}%${running.eta_seconds ? `, ${etaWords(running.eta_seconds)}` : ''}.`
+          : ai?.watching
+            ? 'Waiting while someone watches.'
+            : ''}
+        {waiting ? ` ${waiting} waiting.` : ''}{' '}
+        {running ? (
+          <Btn
+            small
+            kind="ghost"
+            icon="x"
+            id="vo-ai-cancel"
+            onClick={() => void videoOrganization.cancelAiJob(running.id)}
+          >
+            Stop
+          </Btn>
+        ) : null}
+      </div>
     </>
   );
 }
@@ -924,5 +1146,61 @@ export function VideoSubtitles() {
         </Row>
       </Card>
     </VoBlock>
+  );
+}
+
+/** the GPU pack (#2442): the NVIDIA libraries Whisper needs on a graphics
+ *  card. the plain image leaves them out (about 2 GB), so a visible card
+ *  can't be used until they're downloaded, once, beside the models */
+function GpuPack({ pack }: { pack: WhisperStatus['gpu_pack'] }) {
+  if (!pack || (!pack.offer && !pack.installed)) return null;
+  async function remove() {
+    const confirm = shell().showConfirmDialog;
+    if (confirm) {
+      const ok = await confirm({
+        title: 'Remove GPU support?',
+        message:
+          'The NVIDIA libraries are deleted and AI subtitles and Whisper lyrics go back to the CPU after the next restart. You can add them again any time.',
+        confirmText: 'Remove',
+        cancelText: 'Keep it',
+      });
+      if (!ok) return;
+    }
+    void videoOrganization.removeGpuPack();
+  }
+  if (pack.installed) {
+    return (
+      <div className={s.fieldNote} id="vo-gpu-pack">
+        {pack.working
+          ? 'GPU support is installed and working.'
+          : "GPU support is installed, but the card still can't be used. Restart the server, and check the container can see the card."}{' '}
+        <Btn small kind="ghost" icon="x" id="vo-gpu-pack-remove" onClick={() => void remove()}>
+          Remove
+        </Btn>
+      </div>
+    );
+  }
+  if (pack.state === 'installing') {
+    return (
+      <div className={s.fieldNote} id="vo-gpu-pack">
+        Downloading GPU support (about 2 GB). This takes a few minutes; it keeps going if you leave
+        the page.
+      </div>
+    );
+  }
+  return (
+    <div className={s.fieldNote} id="vo-gpu-pack">
+      {pack.state === 'failed' && pack.error ? `Adding GPU support failed: ${pack.error}. ` : ''}
+      <Btn
+        small
+        icon="dl"
+        id="vo-gpu-pack-add"
+        onClick={() => void videoOrganization.installGpuPack()}
+      >
+        {pack.state === 'failed' ? 'Try again' : 'Add GPU support (about 2 GB)'}
+      </Btn>{' '}
+      Downloads the NVIDIA libraries once, next to the models. They survive updates, and no
+      container change is needed.
+    </div>
   );
 }

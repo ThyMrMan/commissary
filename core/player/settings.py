@@ -54,6 +54,17 @@ def _accent(v: Any) -> str:
     raise SettingsError(f"expected one of {', '.join(ACCENT_COLORS)}")
 
 
+# the player's canvas, the manager's dark themes (webui/src/platform/theme.ts).
+# no light ones: the player is a dark room by design, every word on it is light
+CANVAS_THEMES = ("dark", "dim", "oled", "nord", "catppuccin", "forest")
+
+
+def _canvas(v: Any) -> str:
+    if isinstance(v, str) and v.strip().lower() in CANVAS_THEMES:
+        return v.strip().lower()
+    raise SettingsError(f"expected one of {', '.join(CANVAS_THEMES)}")
+
+
 def _commercial_era(v: Any) -> str:
     if isinstance(v, str) and v.strip().lower() in COMMERCIAL_ERAS:
         return v.strip().lower()
@@ -64,6 +75,36 @@ def _commercial_mode(v: Any) -> str:
     if isinstance(v, str) and v.strip().lower() in COMMERCIAL_MODES:
         return v.strip().lower()
     raise SettingsError(f"expected one of {', '.join(COMMERCIAL_MODES)}")
+
+
+SKIP_MODES = ("ask", "auto", "never")
+
+
+def _skip_mode(v: Any) -> str:
+    if isinstance(v, str) and v.strip().lower() in SKIP_MODES:
+        return v.strip().lower()
+    raise SettingsError(f"expected one of {', '.join(SKIP_MODES)}")
+
+
+LOUDNESS_MODES = ("off", "track", "album", "smart")
+
+
+def _loudness_mode(v: Any) -> str:
+    if isinstance(v, str) and v.strip().lower() in LOUDNESS_MODES:
+        return v.strip().lower()
+    raise SettingsError(f"expected one of {', '.join(LOUDNESS_MODES)}")
+
+
+def _db(lo: float, hi: float) -> Callable[[Any], float]:
+    """a level in dB, to the half dB"""
+    def clean(v: Any) -> float:
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v:
+            raise SettingsError(f"expected a number from {lo:g} to {hi:g}")
+        n = round(float(v) * 2) / 2
+        if not lo <= n <= hi:
+            raise SettingsError(f"expected a number from {lo:g} to {hi:g}")
+        return n
+    return clean
 
 
 # a place in the player's sidebar: one of its pages ("/player/movies") or a
@@ -102,20 +143,48 @@ SETTINGS: Dict[str, Tuple[Any, Callable[[Any], Any], str]] = {
     "autoplay_next": (True, _bool, "the next episode plays on its own"),
     "still_watching_after": (3, _int(0, 20),
                              "episodes in a row nobody touched before asking (0: never ask)"),
+    "skip_intro": ("ask", _skip_mode,
+                   "an intro: a Skip intro button (ask), skipped on its own (auto), or nothing (never)"),
+    "skip_credits": ("ask", _skip_mode,
+                     "credits: a Skip credits button (ask), skipped on its own (auto), or nothing (never)"),
+    "skip_recap": ("ask", _skip_mode,
+                   "a recap: a Skip recap button (ask), skipped on its own (auto), or nothing (never)"),
+    "next_at_credits": (True, _bool,
+                        "the next episode counts down from where the credits start, not the last seconds"),
+    "ask_resume": (False, _bool,
+                   "starting something you're partway through asks resume or start over, "
+                   "instead of resuming"),
     "show_movie_ratings": (False, _bool,
                            "show the star rating badge in the corner of movie poster cards"),
     "show_tv_episode_count": (True, _bool,
                               "show the episode count badge on TV show poster cards"),
     "show_year_on_cards": (True, _bool,
                            "show the release year beneath movie and TV poster cards"),
+    "show_episode_badges": (False, _bool,
+                            "show resolution, runtime and rating badges on episode cards"),
+    "show_youtube_titles": (True, _bool,
+                            "show the channel and video title over youtube cards"),
     "accent_color": ("emerald", _accent,
                      "profile accent color for the player across all devices"),
+    "canvas_theme": ("dark", _canvas,
+                     "the player's background: dark, dim, oled, nord, catppuccin or forest"),
     "commercials_enabled": (False, _bool,
                             "play optional retro commercial breaks between Live Guide programs"),
     "commercials_era": ("auto", _commercial_era,
                         "decade or vibe for retro commercials (auto matches each channel)"),
     "commercials_mode": ("cable", _commercial_mode,
                          "classic cable continuous breaks or short 1-2 spot breaks"),
+    "loudness_mode": ("smart", _loudness_mode,
+                      "volume levelling for music: off, track, album, or smart (album gain while an "
+                      "album plays in order, track gain otherwise)"),
+    "loudness_target": (-18.0, _db(-24, -10),
+                        "the loudness levelled music plays at, in LUFS (-18 is the ReplayGain standard)"),
+    "loudness_preamp": (0.0, _db(-12, 12),
+                        "extra gain on top of levelling, in dB"),
+    "loudness_prevent_clipping": (True, _bool,
+                                  "never turn a song up past where its loudest moment would distort"),
+    "video_loudness": (False, _bool,
+                       "level very quiet or very loud videos to the same loudness"),
     "sidebar_order": ([], _nav_ids,
                       "the order of the places in the sidebar; any not listed keep their usual place"),
     "sidebar_hidden": ([], _nav_hidden,

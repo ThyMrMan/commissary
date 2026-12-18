@@ -7,6 +7,7 @@ import { appURL } from '@/platform/url-base';
 
 import type {
   CatalogMovie,
+  CatalogProgress,
   CatalogRecentEpisode,
   CatalogShow,
   CatalogYoutube,
@@ -28,8 +29,6 @@ import {
   libraryThumb,
   posterSet,
   remoteImage,
-  stillSet,
-  WIDE_SIZES,
   youtubeThumb,
   type ImgSize,
 } from './images';
@@ -50,6 +49,12 @@ export interface RailCard {
   artSizes?: string;
   /** a small label over the artwork's corner: a duration, an episode count */
   badge?: string;
+  /**
+   * words over the bottom of the art: the show (a youtube channel) above the
+   * episode (the video). a youtube picture alone doesn't say which video it
+   * is. shown when the profile's show_youtube_titles is on
+   */
+  caption?: { show: string; title: string };
   /** a small tag on the art's top corner: "4K" when another copy is 4K */
   chip?: string;
   /** you have it: a small check on the art, the words in its tooltip */
@@ -93,21 +98,41 @@ export function fraction(
   return Math.min(1, Math.max(0, position / duration));
 }
 
+/**
+ * a youtube video's link: its channel, opened on that video, the way an
+ * episode opens its show. there's no page for a video on its own, so no
+ * channel means no link.
+ */
+export function youtubeVideoHref(
+  videoId: string,
+  channelId: string | null | undefined,
+): string | undefined {
+  return channelId
+    ? `/player/youtube/${encodeURIComponent(channelId)}?video=${encodeURIComponent(videoId)}`
+    : undefined;
+}
+
 export function continueCard(row: ProgressRow): RailCard {
   const meta = row.meta ?? {};
-  const art =
-    row.item_type === 'youtube'
-      ? youtubeThumb(meta.artwork ?? meta.backdrop, 'card', row.item_id)
-      : remoteImage(meta.artwork ?? meta.backdrop);
+  const youtube = row.item_type === 'youtube';
+  const art = youtube
+    ? youtubeThumb(meta.artwork ?? meta.backdrop, 'card', row.item_id)
+    : remoteImage(meta.artwork ?? meta.backdrop);
   return {
     key: `${row.item_type}:${row.item_id}`,
     title: meta.title || 'Untitled',
     subtitle: meta.subtitle,
     art,
-    href: meta.href,
+    // a youtube row saved a bare /player/youtube (the app, older web saves).
+    // its channel rides in parent_id, so open that, on this video
+    href: (youtube && youtubeVideoHref(row.item_id, meta.parent_id)) || meta.href,
     shape: SHAPE_BY_TYPE[row.item_type] ?? 'square',
     progress: fraction(row.position_seconds, row.duration_seconds),
     source: { itemType: row.item_type, itemId: row.item_id },
+    caption:
+      youtube && meta.title
+        ? { show: meta.subtitle || meta.parent_title || 'YouTube', title: meta.title }
+        : undefined,
   };
 }
 
@@ -237,6 +262,22 @@ export const proxiedImage = (url: string | null | undefined) =>
       : appURL(`/api/video/img?u=${encodeURIComponent(url)}`)
     : null;
 
+/**
+ * a card's bar, the same for a movie, an episode and a youtube video: part
+ * watched only, a finished one gets the check instead
+ */
+export function placeProgress(v: {
+  position_seconds?: number;
+  duration_seconds?: number | null;
+  watched?: boolean;
+}): number | undefined {
+  if (v.watched || !v.position_seconds) return undefined;
+  return fraction(v.position_seconds, v.duration_seconds);
+}
+
+/** @deprecated the shared placeProgress; kept for the youtube callers */
+export const youtubeProgress = placeProgress;
+
 export function recentMovieCards(movies: readonly CatalogMovie[], limit = 20): RailCard[] {
   return newestFirst(movies, (m) => m.added_at)
     .slice(0, limit)
@@ -244,6 +285,10 @@ export function recentMovieCards(movies: readonly CatalogMovie[], limit = 20): R
 }
 
 export function movieCard(m: CatalogMovie): RailCard {
+  const progress = placeProgress({
+    ...m,
+    duration_seconds: m.duration_seconds ?? m.runtime_seconds,
+  });
   return {
     key: `movie:${m.id}`,
     title: m.title,
@@ -253,7 +298,9 @@ export function movieCard(m: CatalogMovie): RailCard {
     ...(m.has_poster ? posterArt('movie', m.id) : { art: null }),
     href: `/player/movies/${m.id}`,
     shape: 'poster',
-    have: 'In your library',
+    // the bar says where you are; the check says watched, else that it's yours
+    have: m.watched ? 'Watched' : progress !== undefined ? undefined : 'In your library',
+    progress,
     badge: m.rating ? `★ ${m.rating.toFixed(1)}` : undefined,
     preview: { kind: 'movie', id: m.id },
   };
@@ -306,11 +353,14 @@ export function recentEpisodeCards(
     key: `episode:${e.id}`,
     title: e.show_title,
     subtitle: `S${e.season_number} E${e.episode_number}${e.title ? ` · ${e.title}` : ''}`,
-    ...(e.has_still
-      ? { art: stillSet(e.id).src, artSet: stillSet(e.id).srcSet, artSizes: WIDE_SIZES }
-      : { art: posterUrl('show', e.show_id, 342) }),
+    // the season's poster, else the show's, like plex: not the episode still
+    ...(e.has_season_poster && e.season_id
+      ? posterArt('season', e.season_id)
+      : posterArt('show', e.show_id)),
     href: `/player/tv/${e.show_id}`,
-    shape: 'wide' as const,
+    shape: 'poster' as const,
+    have: e.watched ? 'Watched' : undefined,
+    progress: placeProgress({ ...e, duration_seconds: e.duration_seconds ?? e.runtime_seconds }),
   }));
 }
 
@@ -331,10 +381,17 @@ export function recentYoutubeCards(videos: readonly CatalogYoutube[], limit = 20
     key: `youtube:${v.id}`,
     title: v.title,
     subtitle: v.channel_title ?? undefined,
+    // the video's own still: the channel's season poster is the year drawn big
+    // ("2026") and said nothing about which video this is
     art: youtubeThumb(v.thumbnail_url, 'card', v.id),
-    href: v.channel_id ? `/player/youtube/${encodeURIComponent(v.channel_id)}` : '/player/youtube',
+    // its channel, opened on this video: browse first, one more click plays
+    // it, the way an episode opens its season (the tv and phone do the same)
+    href: youtubeVideoHref(v.id, v.channel_id) ?? '/player/youtube',
     shape: 'wide' as const,
+    caption: { show: v.channel_title || 'YouTube', title: v.title },
     badge: v.duration_seconds ? clockDurationShort(v.duration_seconds) : undefined,
+    have: v.watched ? 'Watched' : undefined,
+    progress: placeProgress(v),
   }));
 }
 
@@ -346,7 +403,7 @@ export function bookCover(book: OwnedBook, size: ImgSize = 'card'): string {
     : appURL(`/api/audiobooks/library/${encodeURIComponent(book.asin)}/cover`);
 }
 
-function posterArt(kind: 'movie' | 'show', id: number) {
+function posterArt(kind: 'movie' | 'show' | 'season', id: number) {
   const set = posterSet(kind, id);
   return { art: set.src, artSet: set.srcSet, artSizes: CARD_SIZES };
 }
@@ -381,19 +438,25 @@ export function ytVideoCard(v: YtVideo, showChannel = true): RailCard {
     title: v.title,
     subtitle: bits.join(' · '),
     art: youtubeThumb(v.thumbnail, 'card', v.id),
-    href: v.channel_id ? `/player/youtube/${encodeURIComponent(v.channel_id)}` : undefined,
+    // its channel on this video: what a new tab or a saved watchlist entry opens
+    href: youtubeVideoHref(v.id, v.channel_id),
     shape: 'wide',
     badge: v.duration_seconds ? clockDurationShort(v.duration_seconds) : undefined,
-    have: v.downloaded ? 'Downloaded: plays from your library' : undefined,
+    progress: placeProgress(v),
+    // watched wins the check, the way the home rows use it
+    have: v.watched ? 'Watched' : v.downloaded ? 'Downloaded: plays from your library' : undefined,
   };
 }
 
 export function ytChannelCard(c: YtChannel): RailCard {
+  const left = c.unwatched_count;
+  const any = (c.video_count ?? 0) > 0 || c.downloaded_count > 0;
   return {
     key: `ytc:${c.id}`,
     title: c.title,
     subtitle: [
       c.subscribers ? `${compactCountShort(c.subscribers)} subscribers` : '',
+      left ? `${left.toLocaleString()} unwatched` : '',
       c.downloaded_count ? `${c.downloaded_count} downloaded` : '',
     ]
       .filter(Boolean)
@@ -401,5 +464,69 @@ export function ytChannelCard(c: YtChannel): RailCard {
     art: remoteImage(c.avatar),
     href: `/player/youtube/${encodeURIComponent(c.id)}`,
     shape: 'square',
+    // how many are left on the corner, like a show; the check once there are none
+    badge: left ? (left > 999 ? '999+' : String(left)) : undefined,
+    have: left === 0 && any ? 'All watched' : undefined,
   };
+}
+
+/** "Self", "Himself - Guest", "Herself (archive footage)": a talk show or news spot, not a role
+ *  for a "More with" row (the app's DetailPresentation.isSelfCredit reads the same) */
+export function isSelfCredit(role?: string | null): boolean {
+  return /^(self|himself|herself|themselves|themself)\b/i.test((role ?? '').trim());
+}
+
+/** each title once by tmdb id (a 4K library's copy is the same film), and never the page's own */
+export function onceByTmdb<T extends { tmdb_id?: number | null }>(
+  items: T[],
+  selfTmdb?: number | null,
+): T[] {
+  const seen = new Set<number>();
+  const out: T[] = [];
+  for (const it of items) {
+    const t = it.tmdb_id ?? 0;
+    if (t > 0) {
+      if (selfTmdb && t === selfTmdb) continue;
+      if (seen.has(t)) continue;
+      seen.add(t);
+    }
+    out.push(it);
+  }
+  return out;
+}
+
+/**
+ * the home rows' check means "watched", Plex's way: on a row of things you
+ * own, "in your library" was on every card and said nothing. cards whose key
+ * is (or ends in) movie:/episode:/youtube: get the check when the profile
+ * watched them and the bar while it's part way (the catalog's progress map),
+ * the same for all three kinds. a card that draws a bar already (a continue
+ * row) is left as it is: the bar is the place, a check would say it's done.
+ */
+export function withWatched(
+  cards: RailCard[],
+  watched?: { movie: string[]; episode: string[]; youtube: string[] },
+  progress?: CatalogProgress,
+): RailCard[] {
+  if (!watched && !progress) return cards;
+  const sets: Record<string, Set<string>> = {
+    movie: new Set(watched?.movie ?? []),
+    episode: new Set(watched?.episode ?? []),
+    youtube: new Set(watched?.youtube ?? []),
+  };
+  return cards.map((c) => {
+    if (c.progress !== undefined) return c;
+    const hit = /(?:^|:)(movie|episode|youtube):([^:]+)$/.exec(c.key);
+    if (!hit) return c;
+    const kind = hit[1] as 'movie' | 'episode' | 'youtube';
+    const id = hit[2]!;
+    const place = progress?.[kind]?.[id];
+    const bar =
+      place && !place.watched
+        ? fraction(place.position_seconds, place.duration_seconds)
+        : undefined;
+    if (bar !== undefined) return { ...c, have: undefined, progress: bar };
+    if (!watched) return c;
+    return { ...c, have: sets[kind]!.has(id) ? 'Watched' : undefined };
+  });
 }

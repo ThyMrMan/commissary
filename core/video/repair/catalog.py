@@ -52,6 +52,12 @@ VIDEO_FINDING_TYPE_META = {
         "label": "Metadata Gaps", "verb": "Re-enrich",
         "blurb": "Movies missing a summary, genres, art or a TMDB match.",
     },
+    "wrong_match": {
+        "label": "Wrong Matches", "verb": "Fix Match",
+        "blurb": "Titles matched to another film or show with the same name.",
+        "confirm": "Each one is re-pointed to the title found for it, or left unmatched "
+                   "when none was sure.",
+    },
     "duplicate_movie": {
         "label": "Duplicate Movies", "verb": None,
         "blurb": "The same movie owned more than once. Review only.",
@@ -133,6 +139,8 @@ VIDEO_JOB_CATEGORIES = {
     "naming_conformance": "Files & storage",
     "watched_cleanup": "Files & storage",
     "shelf_life": "Files & storage",
+    "leaving_soon": "Files & storage",
+    "orphaned_downloads": "Files & storage",
     "youtube_ghosts": "Files & storage",
     "quality_upgrade": "Quality",
     "missing_subtitles": "Quality",
@@ -140,12 +148,15 @@ VIDEO_JOB_CATEGORIES = {
     "movie_collections": "Collection gaps",
     "wishlist_audit": "Collection gaps",
     "metadata_gaps": "Metadata",
+    "wrong_matches": "Metadata",
     "media_info": "Metadata",
+    "loudness": "Metadata",
 }
 
 # Jobs whose fixes move, rename or delete real files. The settings drawer
 # shows its strongest warning on these.
-VIDEO_JOBS_WRITING_FILES = frozenset({"naming_conformance", "watched_cleanup", "shelf_life"})
+VIDEO_JOBS_WRITING_FILES = frozenset({"naming_conformance", "watched_cleanup", "shelf_life", "leaving_soon",
+                                      "orphaned_downloads"})
 
 
 def job_category(job_id: str) -> str:

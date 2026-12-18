@@ -23,6 +23,7 @@ from core.profile_context import admin_only, is_admin_request
 
 from utils.logging_config import get_logger
 from core.permissions import own_or_admin, public, requires, self_only
+from core.security.step_up import recent_auth
 
 logger = get_logger("api.user_profiles")
 
@@ -611,6 +612,23 @@ def update_profile(profile_id):
             kwargs['avatar_color'] = data['avatar_color']
         if 'avatar_url' in data:
             kwargs['avatar_url'] = data['avatar_url'] or None
+        if 'theme' in data:
+            tv = str(data['theme'] or '').strip().lower()
+            if tv not in (
+                'system', 'dark', 'light', 'dim', 'oled',
+                'nord', 'catppuccin', 'forest', 'high-contrast',
+                'paper', 'brutalist', 'aero', 'retro',
+                'synthwave', 'terminal', 'amber', 'gameboy',
+            ):
+                return jsonify({'success': False, 'error': 'Invalid theme'}), 400
+            kwargs['theme'] = tv
+        if 'is_admin' in data and current['is_admin'] and data['is_admin'] \
+                and not (database.get_profile(profile_id) or {}).get('is_admin'):
+            # making someone an admin is the biggest change there is: confirm it's you
+            from core.security import step_up
+            refused = step_up.request_refusal()
+            if refused is not None:
+                return refused
         if 'is_admin' in data and current['is_admin']:
             # profile 1 is always the admin everywhere (pid == 1 checks), so
             # its flag can't be turned off; it would only make the row lie
@@ -741,6 +759,7 @@ def update_profile(profile_id):
 
 @bp.route('/api/profiles/<int:profile_id>', methods=['DELETE'])
 @admin_only
+@recent_auth
 def delete_profile(profile_id):
     """Delete a profile (admin only, can't delete self)"""
     try:
@@ -756,6 +775,9 @@ def delete_profile(profile_id):
         target = database.get_profile(profile_id)
         if not target:
             return jsonify({'success': False, 'error': 'Profile not found'}), 404
+        if target.get('is_guest'):
+            return jsonify({'success': False, 'error': 'guest_kept',
+                            'message': "The Guest profile can be turned off, not deleted."}), 409
 
         success = database.delete_profile(profile_id)
         if success:
@@ -790,6 +812,9 @@ def check_profile_pick(database, profile, *, pin, password, ip, now,
     profile_id = int(profile['id'])
     if profile.get('disabled') and not profile.get('is_admin'):
         return (jsonify({'success': False, 'error': 'This profile is turned off', 'disabled': True}), 403), False
+    if profile.get('is_guest'):
+        # no pin or password, ever: turning it on is the admin's yes
+        return None, False
     if _require_login_enabled() and is_new_sign_in:
         # switching to another profile is a password sign-in, which
         # oidc-only closes (#1839)
@@ -932,6 +957,33 @@ def get_current_profile():
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)}), 500
 
+
+@bp.route('/api/profiles/current/theme', methods=['PUT'])
+@self_only
+def set_current_profile_theme():
+    """Save the active profile's theme preference ('system'|'dark'|'light'|'dim'|'oled')."""
+    try:
+        pid = get_current_profile_id()
+        if not pid:
+            return jsonify({'success': False, 'error': 'No profile selected'}), 401
+        data = request.get_json(silent=True) or {}
+        theme = str(data.get('theme') or '').strip().lower()
+        if theme not in (
+            'system', 'dark', 'light', 'dim', 'oled',
+            'nord', 'catppuccin', 'forest', 'high-contrast',
+            'paper', 'brutalist', 'aero', 'retro',
+            'synthwave', 'terminal', 'amber', 'gameboy',
+        ):
+            return jsonify({'success': False, 'error': 'Invalid theme'}), 400
+        database = get_database()
+        ok = database.update_profile(int(pid), theme=theme)
+        if not ok:
+            return jsonify({'success': False, 'error': 'Profile not found'}), 404
+        return jsonify({'success': True, 'theme': theme})
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+
 @bp.route('/api/profiles/verify-launch-pin', methods=['POST'])
 @public
 def verify_launch_pin():
@@ -966,6 +1018,7 @@ def verify_launch_pin():
 
 @bp.route('/api/profiles/<int:profile_id>/set-recovery', methods=['POST'])
 @own_or_admin
+@recent_auth
 def set_profile_recovery_endpoint(profile_id):
     """Set or clear a profile's recovery question + answer (admin, or self)."""
     try:
@@ -1064,6 +1117,7 @@ def logout_profile():
 
 @bp.route('/api/profiles/<int:profile_id>/set-pin', methods=['POST'])
 @own_or_admin
+@recent_auth
 def set_profile_pin(profile_id):
     """Set or change PIN for a profile (admin or self)"""
     try:
@@ -1073,6 +1127,10 @@ def set_profile_pin(profile_id):
 
         if not current or not may_manage_profile(current_pid, current['is_admin'], profile_id):
             return jsonify({'success': False, 'error': 'Unauthorized'}), 403
+        from core.guest import is_guest as _is_guest
+        if _is_guest(profile_id, database):
+            return jsonify({'success': False, 'error': 'guest_no_pin',
+                            'message': "The Guest profile never has a PIN."}), 409
 
         data = request.json or {}
         pin = data.get('pin', '')
@@ -1083,7 +1141,13 @@ def set_profile_pin(profile_id):
         else:
             pin_hash = None  # Remove PIN
 
+        from core.security import step_up
+        had_proof = step_up.needs_proof(database, current)
         success = database.update_profile(profile_id, pin_hash=pin_hash)
+        if success and pin_hash and int(profile_id) == int(current_pid) and not had_proof:
+            # the first pin on your own profile: you just made the proof, so it
+            # counts as one (the setup wizard turns on sign-in right after)
+            step_up.mark(session, int(profile_id))
         if success and int(profile_id) != int(current_pid):
             _audit('pin_reset' if pin_hash else 'pin_removed', profile_id,
                    (database.get_profile(profile_id) or {}).get('name'))
@@ -1099,6 +1163,7 @@ def set_profile_pin(profile_id):
 
 @bp.route('/api/profiles/<int:profile_id>/set-password', methods=['POST'])
 @own_or_admin
+@recent_auth
 def set_profile_password_endpoint(profile_id):
     """Set or clear a profile's LOGIN password (admin, or the profile itself).
     Distinct from the quick-switch PIN."""
@@ -1108,6 +1173,10 @@ def set_profile_password_endpoint(profile_id):
         current = database.get_profile(current_pid)
         if not current or not may_manage_profile(current_pid, current['is_admin'], profile_id):
             return jsonify({'success': False, 'error': 'Unauthorized'}), 403
+        from core.guest import is_guest as _is_guest
+        if _is_guest(profile_id, database):
+            return jsonify({'success': False, 'error': 'guest_no_password',
+                            'message': "The Guest profile never has a password."}), 409
         data = request.json or {}
         password = data.get('password', '')
         # No-gaps: clearing a password while login mode is on would lock that
@@ -1123,7 +1192,12 @@ def set_profile_password_endpoint(profile_id):
             return jsonify({'success': False,
                             'error': "Can't remove this password while login mode is on — "
                                      "that profile couldn't sign in."}), 400
+        from core.security import step_up
+        had_proof = step_up.needs_proof(database, current)
         ok = database.set_profile_password(profile_id, password)
+        if ok and password and int(profile_id) == int(current_pid) and not had_proof:
+            # the first password on your own profile counts as proof (see set-pin)
+            step_up.mark(session, int(profile_id))
         if ok:
             # a new password signs out every other browser on that profile;
             # the one that changed it (if it's the profile's own) stays in
@@ -1136,7 +1210,14 @@ def set_profile_password_endpoint(profile_id):
                 session['profile_epoch'] = epoch
             if int(profile_id) != int(current_pid):
                 _audit('password_set', profile_id, (database.get_profile(profile_id) or {}).get('name'))
-        return jsonify({'success': bool(ok), 'has_password': database.profile_has_password(profile_id)})
+        has = database.profile_password_state(profile_id)
+        if ok and bool(password) and has is not True:
+            # the write said yes and the row says otherwise (or couldn't be
+            # read): say so here, not one step later as "set a password
+            # first" (#2607)
+            return jsonify({'success': False, 'has_password': bool(has),
+                            'error': "The password didn't save. Try again in a moment."}), 503
+        return jsonify({'success': bool(ok), 'has_password': bool(has)})
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)}), 500
 
@@ -2120,6 +2201,7 @@ def link_plex_home_user():
 
 @bp.route('/api/profiles/me/plex-connect/start', methods=['POST'])
 @requires("account.connect")
+@recent_auth
 def plex_connect_start():
     """connect with plex from my account: anyone, home user or a friend the
     server is shared with, proves their plex account on plex's own page.
@@ -2211,6 +2293,7 @@ def my_oidc_status():
 
 @bp.route('/api/profiles/me/oidc-connect/start', methods=['GET'])
 @requires("account.connect")
+@recent_auth
 def oidc_connect_start():
     """connect with oidc from my account: the signed-in profile proves its
     account at the provider, and oidc sign-in lands on it from then on. this

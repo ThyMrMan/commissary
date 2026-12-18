@@ -69,25 +69,47 @@ _ALLOWED_POST = frozenset({
     '/api/auth/recovery-reset',
     '/api/auth/plex/start',          # sign in with plex: the pin, bound to this session
     '/api/auth/plex/check',          # sign in with plex: poll it, sign in on approval
+    '/api/auth/plex/home',           # sign in with plex: the plex home user picked (#2612)
 })
 
 
 def is_open_profile_path(path: str, method: str) -> bool:
     """paths every gate leaves open: accepting an invite link (the token is
     the credential, an admin minted it), a profile's video calendar feed (same,
-    its token), and a profile's avatar image, which the picker draws before
-    anyone is signed in."""
+    its token), the signed stream routes (same, the token in the url, minted
+    for one profile and one item), and a profile's avatar image, which the
+    picker draws before anyone is signed in."""
     import re
     method = (method or 'GET').upper()
     if path.startswith('/api/invite/') and method in ('GET', 'POST'):
+        return True
+    # the signed stream routes (chromecast's cast-stream/cast-hls and the
+    # header-less player's token-stream): the HMAC ?ct= token in the url is
+    # the credential, scoped to one profile, one item and one part. a player
+    # fetching one has no session to unlock the launch PIN or sign in with,
+    # so every gate leaves these open and the route checks the token itself.
+    # reads only: anything but a stream fetch stays closed
+    if method in ('GET', 'HEAD', 'OPTIONS') and (
+        path.startswith('/api/player/cast-stream/') or path.startswith('/api/player/cast-hls/')
+        or path.startswith('/api/player/token-stream/')
+        or path.startswith('/api/player/token-transcode/')
+    ):
         return True
     # a device redeeming its pairing code (the code is the credential, an
     # admin minted it; api/devices.py redeem_code)
     if path == '/api/devices/redeem' and method == 'POST':
         return True
+    # pairing on the home network: finding the server and its sealed answer
+    # (the routes refuse anything outside the home; api/devices.py local_*)
+    if (path, method) in (('/api/devices/local/hello', 'GET'), ('/api/devices/local/lookup', 'POST')):
+        return True
     # the reachability check's one-time URL (the nonce only lives in this
     # process and the answer is the nonce itself; api/devices.py)
     if method == 'GET' and path.startswith('/api/devices/reachability/'):
+        return True
+    # the server proving its address is its own: public and signed, the app
+    # and the tunnel check fetch it with no profile (api/remote_access.py)
+    if method == 'GET' and path == '/api/devices/whoami':
         return True
     # the video calendar's iCal feed: calendar apps fetch it with no cookie, and
     # the token in the path is the credential (the route refuses unknown ones)
@@ -108,9 +130,15 @@ def no_profile_request_is_blocked(path: str, method: str) -> bool:
     # key-authed public api: the key is the credential there
     if path.startswith('/api/v1/') and not path.startswith('/api/v1/api-keys-internal'):
         return False
-    # signed short-lived Chromecast stream endpoints: HMAC ?ct= token is the credential there
-    if method in ('GET', 'OPTIONS') and (
+    # signed short-lived stream endpoints (Chromecast's, and the header-less
+    # player's token-stream): the HMAC ?ct= token is the credential there.
+    # HEAD rides on the whole block: a player probing the bytes before it
+    # plays sends one, and the cast answers already advertise it as a
+    # method they take
+    if method in ('GET', 'HEAD', 'OPTIONS') and (
         path.startswith('/api/player/cast-stream/') or path.startswith('/api/player/cast-hls/')
+        or path.startswith('/api/player/token-stream/')
+        or path.startswith('/api/player/token-transcode/')
     ):
         return False
     if method == 'GET' and path in _ALLOWED_GET:
@@ -142,15 +170,23 @@ __all__ = ['resolve_session_profile', 'no_profile_request_is_blocked', 'is_open_
 # what the page shell needs to draw the sidebar before the profile fetch
 # lands (#2156). nothing secret: the same fields /api/profiles/current hands
 # this session anyway.
-_BOOT_PROFILE_FIELDS = ('id', 'is_admin', 'allowed_pages', 'allowed_sides', 'can_download', 'home_page')
+_BOOT_PROFILE_FIELDS = ('id', 'is_admin', 'allowed_pages', 'allowed_sides', 'can_download', 'home_page', 'theme')
 
 
-def boot_profile(profile_id, get_profile) -> Optional[dict]:
+# the permissions webui/static/early-data.js checks before it asks for a
+# page's first data from <head>: the @requires of the routes it may start
+EARLY_DATA_PERMISSIONS = ('music.access', 'music.discover', 'music.library', 'movies.access', 'tv.access')
+
+
+def boot_profile(profile_id, get_profile, can=None) -> Optional[dict]:
     """the slice of the request's profile the page renders in, or None.
 
     profile_id is what the request acts as (g.profile_id: None when signed
     out, locked or nobody picked). None means the page hides the nav until
     init.js knows who it is, so a member never sees the admin's sidebar.
+    can: permission -> bool for this request (core.permissions.can); when
+    given, out['can'] holds EARLY_DATA_PERMISSIONS, so early-data.js never
+    starts a call the route would refuse.
     """
     if not profile_id:
         return None
@@ -167,4 +203,27 @@ def boot_profile(profile_id, get_profile) -> Optional[dict]:
     out = {k: profile.get(k) for k in _BOOT_PROFILE_FIELDS}
     out['is_admin'] = bool(out['is_admin'])
     out['can_download'] = out['can_download'] is not False and out['can_download'] != 0
+    out['theme'] = out.get('theme') or 'dark'
+    if can is not None:
+        granted = {}
+        for perm in EARLY_DATA_PERMISSIONS:
+            try:
+                granted[perm] = bool(can(perm))
+            except Exception as e:  # noqa: BLE001 - unknown means no early call
+                logger.debug("boot permission %s failed: %s", perm, e)
+                granted[perm] = False
+        out['can'] = granted
     return out
+
+
+def counted_profiles(profiles, *, setup_done: bool = True) -> int:
+    """the profiles that decide whether a request with no session is the
+    admin's: every one but the built-in guest while it's switched off. 3.7.1
+    made the guest on first boot, which made every single-user install look
+    like two profiles, and their tokenless scripts got 401 (#2428).
+
+    until setup is finished the guest doesn't count at all: the browser
+    running setup is the admin's, and with the guest on it got 401
+    profile_required on its first save (#2578)"""
+    return sum(1 for p in (profiles or [])
+               if not ((p or {}).get('is_guest') and (not setup_done or (p or {}).get('disabled'))))

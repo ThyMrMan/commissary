@@ -5,7 +5,8 @@
  * This is the whole picture: the music database, the player's and the
  * audiobooks' (which ride along with every music backup), the video
  * database, and the key every saved credential is encrypted with. Each can
- * be backed up, downloaded and restored from here.
+ * be backed up, downloaded and restored from here, and all of it at once
+ * (whole-backup.tsx): one zip down, one zip back up.
  *
  * It loads when the pill is first opened, and again on each arrival.
  */
@@ -14,6 +15,7 @@ import { useCallback, useEffect, useState } from 'react';
 
 import type { BackupListResponse } from '@/routes/tools/-tools.types';
 
+import { confirmThenFollow } from '@/platform/step-up';
 import {
   backupDownloadUrl,
   createBackup,
@@ -30,8 +32,10 @@ import {
   type VideoBackupList,
 } from '@/routes/tools/-video-tools.api';
 
-import { Btn, Card, Note, Row } from '../../ui';
+import { Btn, Card, Note, NumberField, Row, TextField } from '../../ui';
 import s from '../../ui/settings.module.css';
+import { sizeOf } from './sizes';
+import { WholeBackup } from './whole-backup';
 
 interface CompanionBackup {
   filename: string;
@@ -67,11 +71,7 @@ export function stampOf(filename: string): string {
   });
 }
 
-export function sizeOf(bytes: number): string {
-  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
-  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
-  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
-}
+export { sizeOf };
 
 async function confirm(title: string, message: string, confirmText: string) {
   return (await window.showConfirmDialog?.({ title, message, confirmText })) ?? false;
@@ -232,11 +232,201 @@ function DatabaseHealth({
   );
 }
 
+/**
+ * how many backups of each database are kept (#2587). one number for every
+ * backup, manual or scheduled: the manual video backup kept 8 and the
+ * scheduled one 5, of the same files
+ */
+export function KeepBackups({
+  shown,
+  onSaved,
+}: {
+  shown: boolean;
+  onSaved?: (keep: number) => void;
+}) {
+  const [keep, setKeep] = useState<number | null>(null);
+  const [range, setRange] = useState({ min: 1, max: 50 });
+  const [draft, setDraft] = useState('');
+  const [saved, setSaved] = useState(false);
+
+  useEffect(() => {
+    if (!shown) return;
+    void (async () => {
+      try {
+        const data = (await (await fetch('/api/database/backups/keep')).json()) as {
+          success?: boolean;
+          keep?: number;
+          min?: number;
+          max?: number;
+        };
+        if (data.success && typeof data.keep === 'number') {
+          setKeep(data.keep);
+          setDraft(String(data.keep));
+          setRange({ min: data.min ?? 1, max: data.max ?? 50 });
+          onSaved?.(data.keep);
+        }
+      } catch {
+        setKeep(null);
+      }
+    })();
+  }, [shown]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const save = async () => {
+    const want = Number(draft);
+    if (!Number.isInteger(want) || want === keep) {
+      if (keep !== null) setDraft(String(keep));
+      return;
+    }
+    try {
+      const response = await fetch('/api/database/backups/keep', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ keep: want }),
+      });
+      const data = (await response.json()) as { success?: boolean; keep?: number; error?: string };
+      if (!data.success || typeof data.keep !== 'number') {
+        toast(data.error || 'Not saved', 'error');
+        if (keep !== null) setDraft(String(keep));
+        return;
+      }
+      setKeep(data.keep);
+      setDraft(String(data.keep));
+      setSaved(true);
+      onSaved?.(data.keep);
+    } catch {
+      toast('That did not go through. Try again in a moment.', 'error');
+    }
+  };
+
+  if (keep === null) return null;
+  return (
+    <Card title="Keeping backups">
+      <BackupFolder shown={shown} />
+      <Row
+        label="Backups kept of each database"
+        htmlFor="backups-keep"
+        help="Manual and scheduled backups both keep this many. The oldest go first, never the newest healthy one."
+        saved={saved}
+      >
+        <NumberField
+          id="backups-keep"
+          min={range.min}
+          max={range.max}
+          value={draft}
+          onChange={(event) => {
+            setSaved(false);
+            setDraft(event.target.value);
+          }}
+          onBlur={() => void save()}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') (event.target as HTMLInputElement).blur();
+          }}
+        />
+      </Row>
+    </Card>
+  );
+}
+
+/**
+ * where backups go (#2588): another drive, a NAS or a folder mounted into the
+ * container. empty is beside each database, as it always was. the server
+ * refuses a folder it can't write into
+ */
+export function BackupFolder({ shown }: { shown: boolean }) {
+  const [folder, setFolder] = useState<string | null>(null);
+  const [beside, setBeside] = useState('');
+  const [draft, setDraft] = useState('');
+  const [error, setError] = useState('');
+  const [saved, setSaved] = useState(false);
+
+  useEffect(() => {
+    if (!shown) return;
+    void (async () => {
+      try {
+        const data = (await (await fetch('/api/database/backups/folder')).json()) as {
+          success?: boolean;
+          folder?: string;
+          beside?: string;
+        };
+        if (data.success) {
+          setFolder(data.folder ?? '');
+          setDraft(data.folder ?? '');
+          setBeside(data.beside ?? '');
+        }
+      } catch {
+        setFolder(null);
+      }
+    })();
+  }, [shown]);
+
+  const save = async () => {
+    const want = draft.trim();
+    if (folder === null || want === folder) return;
+    try {
+      const response = await fetch('/api/database/backups/folder', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ folder: want }),
+      });
+      const data = (await response.json()) as {
+        success?: boolean;
+        folder?: string;
+        error?: string;
+      };
+      if (!data.success) {
+        setError(data.error || 'Not saved');
+        return;
+      }
+      setError('');
+      setFolder(data.folder ?? '');
+      setDraft(data.folder ?? '');
+      setSaved(true);
+    } catch {
+      toast('That did not go through. Try again in a moment.', 'error');
+    }
+  };
+
+  if (folder === null) return null;
+  return (
+    <Row
+      label="Backup folder"
+      htmlFor="backups-folder"
+      help={
+        'New backups go here, for example another drive. Empty keeps them beside each database' +
+        (beside ? ` (${beside})` : '') +
+        '. Backups already made stay where they are and can still be restored.'
+      }
+      error={error || undefined}
+      saved={saved}
+      wide
+    >
+      <TextField
+        id="backups-folder"
+        full
+        mono
+        placeholder="Beside each database"
+        value={draft}
+        invalid={Boolean(error)}
+        onChange={(event) => {
+          setSaved(false);
+          setError('');
+          setDraft(event.target.value);
+        }}
+        onBlur={() => void save()}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter') (event.target as HTMLInputElement).blur();
+        }}
+      />
+    </Row>
+  );
+}
+
 export function BackupsView({ shown, opened }: { shown: boolean; opened: number }) {
   const [music, setMusic] = useState<BackupListResponse | null>(null);
   const [others, setOthers] = useState<CompanionList | null>(null);
   const [video, setVideo] = useState<VideoBackupList | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [kept, setKept] = useState(5);
 
   const load = useCallback(async () => {
     const [m, v] = await Promise.all([fetchBackups(), fetchVideoBackups()]);
@@ -358,9 +548,11 @@ export function BackupsView({ shown, opened }: { shown: boolean; opened: number 
   return (
     <div className={s.cards}>
       <DatabaseHealth shown={shown} onRestore={(name) => void restoreMusic(name)} />
+      <WholeBackup shown={shown} />
+      <KeepBackups shown={shown} onSaved={setKept} />
       <Card
         title="Music"
-        hint="The library, playlists, wishlist, listening history and every setting. The newest five are kept."
+        hint={`The library, playlists, wishlist, listening history and every setting. The newest ${kept} are kept.`}
         actions={
           <Btn kind="primary" small busy={busy === 'music'} onClick={() => void backupMusic()}>
             Back up now
@@ -374,7 +566,11 @@ export function BackupsView({ shown, opened }: { shown: boolean; opened: number 
               label={stampOf(b.filename)}
               help={`${b.size_mb} MB${b.version ? ` · v${b.version.split('+')[0]}` : ''}`}
             >
-              <a className={`${s.btn} ${s.btnSm}`} href={backupDownloadUrl(b.filename)}>
+              <a
+                className={`${s.btn} ${s.btnSm}`}
+                href={backupDownloadUrl(b.filename)}
+                onClick={confirmThenFollow}
+              >
                 Download
               </a>
               <Btn
@@ -445,7 +641,11 @@ export function BackupsView({ shown, opened }: { shown: boolean; opened: number 
         {video?.backups.length ? (
           video.backups.map((b) => (
             <Row key={b.name} label={stampOf(b.name)} help={sizeOf(b.size_bytes)}>
-              <a className={`${s.btn} ${s.btnSm}`} href={videoBackupDownloadUrl(b.name)}>
+              <a
+                className={`${s.btn} ${s.btnSm}`}
+                href={videoBackupDownloadUrl(b.name)}
+                onClick={confirmThenFollow}
+              >
                 Download
               </a>
               <Btn
@@ -471,7 +671,11 @@ export function BackupsView({ shown, opened }: { shown: boolean; opened: number 
             label="Keep a copy with your backups"
             help="A copy is also kept beside the database with every music backup."
           >
-            <a className={`${s.btn} ${s.btnSm}`} href="/api/database/encryption-key/download">
+            <a
+              className={`${s.btn} ${s.btnSm}`}
+              href="/api/database/encryption-key/download"
+              onClick={confirmThenFollow}
+            >
               Download the key
             </a>
           </Row>

@@ -32,7 +32,8 @@ def db(tmp_path, monkeypatch):
                         lambda db_, dl, err: spawned.append((dl["id"], err)))
     removed = []
     import core.video.client_grab as cg
-    monkeypatch.setattr(cg, "remove", lambda source, ref, delete_files=True:
+    # client_id: the instance the grab went to (#2336), passed along
+    monkeypatch.setattr(cg, "remove", lambda source, ref, delete_files=True, client_id=None:
                         removed.append((source, ref, delete_files)) or True)
     vdb.removed = removed
     vdb.published = published
@@ -159,6 +160,7 @@ def test_a_replaced_release_leaves_the_client_with_its_files(db):
     # failed sab job kept its partial files
     monitor._fail_or_retry(db, _row(db, source="torrent"), "Stalled", client_failure=True)
     assert db.removed == [("torrent", "SABnzbd_nzo_x", True)]
+
 
 
 def test_a_release_it_gave_up_on_stays_in_the_client(db):

@@ -34,6 +34,8 @@ TEXT_CODECS = {"subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text", "mic
 IMAGE_CODECS = {"hdmv_pgs_subtitle", "pgssub", "dvd_subtitle", "dvdsub", "dvb_subtitle", "xsub"}
 SIDECAR_EXTS = (".srt", ".ass", ".ssa", ".vtt", ".sub")
 BROWSER_AUDIO = {"aac", "mp3", "opus", "vorbis", "flac"}
+# ffprobe's field_order for a picture stored as two fields
+INTERLACED_ORDERS = {"tt", "bb", "tb", "bt"}
 
 _probe_cache: Dict[Any, Dict[str, Any]] = {}
 _probe_lock = threading.Lock()
@@ -82,7 +84,12 @@ def parse_probe(data: Dict[str, Any]) -> Dict[str, Any]:
                           "width": _num(st.get("width")), "height": _num(st.get("height")),
                           "fps": _fps(st.get("avg_frame_rate") or st.get("r_frame_rate")),
                           "bit_depth": _bit_depth(st), "transfer": st.get("color_transfer") or None,
-                          "bitrate": _num(st.get("bit_rate"))})
+                          "bitrate": _num(st.get("bit_rate")),
+                          # broadcast recordings (1080i hdtv): copied into the
+                          # converter's mp4 they stutter on a tv, so they're
+                          # deinterlaced instead (transcode.plan). only said when true
+                          **({"interlaced": True}
+                             if str(st.get("field_order") or "").lower() in INTERLACED_ORDERS else {})})
     fmt = data.get("format") or {}
     return {"audio": audio, "subtitles": subs, "video": video,
             "format": {"name": fmt.get("format_name") or None, "bitrate": _num(fmt.get("bit_rate")),
@@ -140,11 +147,33 @@ def sidecars(video_path: str) -> List[Dict[str, Any]]:
             continue  # another video's name that starts the same way
         m = _LANG_IN_NAME.search(rest) if rest else None
         flags = rest.lower().split(".")
-        out.append({"id": f"x{len(out)}", "language": (m.group(1).lower() if m else None),
+        lang = m.group(1).lower() if m else None
+        # the ai marker (``Movie.ai.en.srt``) is never the language
+        if lang == "ai":
+            lang = None
+        out.append({"id": f"x{len(out)}", "language": lang,
                     "title": None, "codec": ext.lower().lstrip("."), "default": False,
-                    "forced": "forced" in flags, "sdh": "sdh" in flags or "hi" in flags or "cc" in flags,
+                    "forced": "forced" in flags,
+                    "sdh": "sdh" in flags or "cc" in flags or ("hi" in flags and m is not None and m.group(1).lower() != "hi"),
+                    "ai": "ai" in flags,
                     "external": True, "kind": "text", "path": os.path.join(folder, entry)})
     return out
+
+
+def sidecar_key(path: str) -> Any:
+    """a subtitle file's cache key: its path, size and mtime, so a rewrite
+    (an upgrade, a resync, a manual replace) is a new WebVTT at once"""
+    try:
+        st = os.stat(path)
+        return ("sidecar", path, st.st_size, getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)))
+    except OSError:
+        return ("sidecar", path, None, None)
+
+
+def sidecar_sig(path: str) -> str:
+    """size and mtime as one string (the saved delay's check)"""
+    key = sidecar_key(path)
+    return "" if key[2] is None else f"{key[2]}:{key[3]}"
 
 
 def parse_chapters(data: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -179,7 +208,7 @@ def probe(ffprobe: str, source: str, key: Any) -> Dict[str, List[Dict[str, Any]]
         return hit
     cmd = [ffprobe, "-v", "error", "-show_entries",
            "stream=index,codec_type,codec_name,profile,channels,channel_layout,bit_rate,sample_rate,"
-           "width,height,avg_frame_rate,r_frame_rate,pix_fmt,bits_per_raw_sample,color_transfer"
+           "width,height,avg_frame_rate,r_frame_rate,pix_fmt,bits_per_raw_sample,color_transfer,field_order"
            ":stream_tags=language,title:stream_disposition=default,forced,hearing_impaired,attached_pic"
            ":format=format_name,bit_rate,duration"
            ":chapter=start_time,end_time:chapter_tags=title", "-of", "json", source]

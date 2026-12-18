@@ -33,7 +33,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from core.subsonic import response as R
 
-ARTIST, ALBUM, TRACK, PLAYLIST, MIX = "ar", "al", "tr", "pl", "mx"
+ARTIST, ALBUM, TRACK, PLAYLIST, MIX, OTF = "ar", "al", "tr", "pl", "mx", "otf"
 IGNORED_ARTICLES = ("The", "El", "La", "Los", "Las", "Le", "Les", "A", "An")
 SNAPSHOT_TTL = 15 * 60
 _SNAPSHOT_KEEP = 6
@@ -206,6 +206,17 @@ class Snapshot:
     by_id_order: List[Album] = field(default_factory=list)
     cumulative: List[int] = field(default_factory=list)   # songs before each album in by_id_order
     lock: threading.Lock = field(default_factory=threading.Lock)
+    # artists credited on songs of these albums who aren't an album's own
+    # artist (a guest, a collab partner): id -> {name, sort_name, albums,
+    # folded}. worked out the first time something asks (#2512)
+    guests: Optional[Dict[int, Dict[str, Any]]] = None
+    # every credited artist -> the albums they have a playable song on, from
+    # the same pass: an artist's page and the artist list count the same albums
+    credited: Optional[Dict[int, set]] = None
+    # album artist -> own albums plus the ones they're credited on
+    page_counts: Optional[Dict[int, int]] = None
+    # one build of the guest list per snapshot: a second asker waits for it
+    guests_lock: threading.Lock = field(default_factory=threading.Lock)
 
     def ordered(self, how: str) -> List[Album]:
         with self.lock:
@@ -327,6 +338,22 @@ def forget_snapshots() -> None:
         _snapshots.clear()
 
 
+def replay_gain(loud: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """OpenSubsonic's replayGain for a song: trackGain/albumGain in dB,
+    trackPeak/albumPeak linear, baseGain 0 (an opus file's header gain is
+    already in what the decoder plays, and our gains are measured after it).
+    gains are the file's own (the same numbers its tags carry), relative to
+    the library's ReplayGain reference, as every other server sends them."""
+    if not loud:
+        return None
+    out: Dict[str, Any] = {"baseGain": 0.0}
+    for key, name in (("track_gain", "trackGain"), ("album_gain", "albumGain"),
+                      ("track_peak", "trackPeak"), ("album_peak", "albumPeak")):
+        if loud.get(key) is not None:
+            out[name] = float(loud[key])
+    return out if len(out) > 1 else None
+
+
 # ── rows ─────────────────────────────────────────────────────────────────
 
 class Library:
@@ -376,6 +403,28 @@ class Library:
                  WHERE t.id IN (SELECT value FROM json_each(:ids)) AND {owned_track_sql('t')}{self._hidden()}""",
             {"ids": json.dumps(ids)}).fetchall()
         by = {int(r["id"]): dict(r) for r in rows}
+        # each song's ReplayGain, for clients that level (OpenSubsonic replayGain)
+        try:
+            from core import loudness
+            gains = loudness.for_files(self.conn, [r["file_id"] for r in by.values() if r.get("file_id")])
+        except Exception:  # noqa: BLE001 - a song without gains still plays
+            gains = {}
+        for r in by.values():
+            r["loudness"] = gains.get(r.get("file_id"))
+        # each song's own credits (a compilation track is its performer's, not
+        # Various Artists'): one read on lib2_track_artists' primary key
+        credits: Dict[int, List[Dict[str, Any]]] = {}
+        for c in self.conn.execute(
+                """SELECT ta.track_id, COALESCE(a.canonical_artist_id, a.id) AS artist_id, a.name
+                     FROM lib2_track_artists ta JOIN lib2_artists a ON a.id = ta.artist_id
+                    WHERE ta.track_id IN (SELECT value FROM json_each(:ids))
+                    ORDER BY ta.track_id, ta.role = 'featured', ta.position""",
+                {"ids": json.dumps(list(by))}).fetchall():
+            row = credits.setdefault(int(c["track_id"]), [])
+            if all(x["id"] != c["artist_id"] for x in row):
+                row.append({"id": c["artist_id"], "name": c["name"] or ""})
+        for tid, r in by.items():
+            r["credits"] = credits.get(tid) or []
         seen, out = set(), []
         for i in ids:
             if i in by and i not in seen:
@@ -397,6 +446,7 @@ class Library:
         suffix = os.path.splitext(path)[1].lstrip(".").lower()
         genres = _genres(r.get("genres"))
         artist = r.get("track_artist") or r.get("artist_name") or ""
+        credits = r.get("credits") or []
         tid = int(r["id"])
         out = {
             "id": sid(TRACK, tid), "parent": sid(ALBUM, r["album_id"]), "isDir": False,
@@ -412,18 +462,25 @@ class Library:
                                   os.path.basename(path) if path else _safe(r.get("title"))),
             "playCount": int(r.get("play_count") or 0), "played": _iso(r.get("last_played")),
             "created": _iso(r.get("added_at")), "albumId": sid(ALBUM, r["album_id"]),
-            "artistId": sid(ARTIST, r["artist_id"]) if r.get("artist_id") is not None else None,
+            "artistId": (sid(ARTIST, credits[0]["id"]) if credits
+                         else sid(ARTIST, r["artist_id"]) if r.get("artist_id") is not None else None),
             "type": "music", "mediaType": "song", "isVideo": False,
             "bpm": _int(r.get("bpm")), "musicBrainzId": r.get("musicbrainz_id") or None,
             "isrc": [r["isrc"]] if r.get("isrc") else None,
             "genres": [{"name": g} for g in genres],
             "displayArtist": artist,
-            "artists": ([{"id": sid(ARTIST, r["artist_id"]), "name": r.get("artist_name") or ""}]
+            # every credited artist, in credited order (OpenSubsonic); the album's
+            # artist only when the song has no credits of its own
+            "artists": ([{"id": sid(ARTIST, c["id"]), "name": c["name"]} for c in credits] if credits
+                        else [{"id": sid(ARTIST, r["artist_id"]), "name": r.get("artist_name") or ""}]
                         if r.get("artist_id") is not None and not r.get("track_artist") else None),
             "explicitStatus": "explicit" if r.get("is_explicit") else "",
             "starred": self.starred.get((TRACK, tid)),
             "userRating": self.ratings.get((TRACK, tid)),
         }
+        gain = replay_gain(r.get("loudness"))
+        if gain:
+            out["replayGain"] = gain
         if self.bridge is not None:
             marker = self.bridge(r.get("file_source"), path)
             if marker:
@@ -524,25 +581,152 @@ class Library:
     def artist_album_ids(self, artist_id: int) -> List[int]:
         snap = self.snap()
         if int(artist_id) not in snap.artists:
-            raise R.not_found("Artist")
+            # a song's own artist with no album of their own (a compilation
+            # track, a guest): the albums they're on, so a song's artistId
+            # always opens somewhere
+            on = self.appears_on(artist_id)
+            if not on:
+                raise R.not_found("Artist")
+            return on
         return [a.id for a in sorted((a for a in snap.albums if a.artist_id == int(artist_id)),
                                      key=lambda a: (a.year or 0, sort_key(a.title)))]
 
-    def artist_id3(self, artist_id: int, info: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def appears_on(self, artist_id: int) -> List[int]:
+        """the albums this profile can see with a song credited to the artist"""
         snap = self.snap()
-        meta = snap.artists.get(int(artist_id)) or {}
+        aliases = self.artist_alias_ids(artist_id)
+        if not aliases:
+            return []
+        found = {int(r[0]) for r in self.conn.execute(
+            """SELECT DISTINCT t.album_id FROM lib2_track_artists ta
+                 JOIN lib2_tracks t ON t.id = ta.track_id
+                WHERE ta.artist_id IN (SELECT value FROM json_each(:ids))""",
+            {"ids": json.dumps(aliases)})}
+        return [a.id for a in sorted((a for a in snap.albums if a.id in found),
+                                     key=lambda a: (a.year or 0, sort_key(a.title)))]
+
+    def guest_artists(self, snap: Optional["Snapshot"] = None) -> Dict[int, Dict[str, Any]]:
+        """artists credited on songs this profile can see who aren't the main
+        artist of any of those albums (a guest, a collab partner), the way
+        jellyfin lists them (#2512). one pass over the song credits per
+        library snapshot, kept on the snapshot. a caller that already holds
+        the snapshot passes it, so one request never mixes two snapshots"""
+        snap = snap or self.snap()
+        if snap.guests is not None:
+            return snap.guests
+        with snap.guests_lock:
+            if snap.guests is None:
+                credited, guests = self._build_guests(snap)
+                own: Dict[int, set] = {}
+                for a in snap.albums:
+                    if a.artist_id is not None:
+                        own.setdefault(a.artist_id, set()).add(a.id)
+                snap.page_counts = {aid: len(ids | credited.get(aid, set())) for aid, ids in own.items()}
+                snap.credited = credited
+                snap.guests = guests
+        return snap.guests
+
+    def credited_albums(self, artist_id: int, snap: Optional["Snapshot"] = None) -> set:
+        """the visible albums with a playable song credited to this artist"""
+        snap = snap or self.snap()
+        self.guest_artists(snap)
+        return set((snap.credited or {}).get(int(artist_id), set()))
+
+    def _build_guests(self, snap: "Snapshot") -> Tuple[Dict[int, set], Dict[int, Dict[str, Any]]]:
+        from core.library2.song_search import fold
+        album_ids = json.dumps([a.id for a in snap.albums])
+        # only songs this profile may play, the snapshot's own rule: a guest
+        # on a song it can't play (no file in its library, hidden explicit)
+        # isn't an artist it can see
+        pairs = self.conn.execute(
+            f"""SELECT COALESCE(ar.canonical_artist_id, ar.id) AS aid, t.album_id
+                  FROM lib2_tracks t
+                  JOIN lib2_albums al ON al.id = t.album_id
+                  JOIN lib2_track_artists ta ON ta.track_id = t.id
+                  JOIN lib2_artists ar ON ar.id = ta.artist_id
+                 WHERE t.album_id IN (SELECT value FROM json_each(?))
+                   AND {owned_track_sql('t')}{self._hidden()}
+                 GROUP BY aid, t.album_id""", (album_ids,)).fetchall()
+        credited: Dict[int, set] = {}
+        counts: Dict[int, int] = {}
+        for aid, album in pairs:
+            if aid is None:
+                continue
+            credited.setdefault(int(aid), set()).add(int(album))
+            if int(aid) not in snap.artists:
+                counts[int(aid)] = counts.get(int(aid), 0) + 1
+        guests: Dict[int, Dict[str, Any]] = {}
+        if counts:
+            for r in self.conn.execute(
+                    "SELECT id, name, sort_name FROM lib2_artists WHERE id IN (SELECT value FROM json_each(?))",
+                    (json.dumps(sorted(counts)),)):
+                name = r[1] or ""
+                if name.strip():
+                    guests[int(r[0])] = {"name": name, "sort_name": r[2], "albums": counts[int(r[0])],
+                                         "folded": fold(name)}
+        return credited, guests
+
+    def is_artist(self, artist_id: int) -> bool:
+        """an album's own artist, or one credited only on songs (#2512). an
+        album artist never builds the guest list"""
+        snap = self.snap()
+        return int(artist_id) in snap.artists or int(artist_id) in self.guest_artists(snap)
+
+    def artist_page_album_ids(self, artist_id: int) -> List[int]:
+        """getArtist's albums: the artist's own first, then the albums they're
+        credited on under another album artist, so a collab never leaves their
+        page once they have an album of their own (#2512)"""
+        snap = self.snap()
+
+        def in_order(ids):
+            return [a.id for a in sorted((snap.by_id[i] for i in ids if i in snap.by_id),
+                                         key=lambda a: (a.year or 0, sort_key(a.title), a.id))]
+
+        credited = self.credited_albums(artist_id, snap)
+        if int(artist_id) not in snap.artists:
+            # a guest: the albums they have a playable song on (the same
+            # albums the artist list counts), else the old appears-on answer
+            return in_order(credited) if credited else self.artist_album_ids(artist_id)
+        own = self.artist_album_ids(artist_id)
+        return own + in_order(credited - set(own))
+
+    def page_album_count(self, artist_id: int, snap: Optional["Snapshot"] = None) -> int:
+        """how many albums the artist's page lists: own plus credited, the
+        number getArtists and getArtist both give (#2512). pass the snapshot
+        when counting many artists: one read for the whole list"""
+        snap = snap or self.snap()
+        self.guest_artists(snap)
+        counts = snap.page_counts or {}
+        if int(artist_id) in counts:
+            return counts[int(artist_id)]
+        meta = snap.artists.get(int(artist_id)) or (snap.guests or {}).get(int(artist_id)) or {}
+        return int(meta.get("albums") or 0)
+
+    def artist_id3(self, artist_id: int, info: Optional[Dict[str, Any]] = None,
+                   snap: Optional["Snapshot"] = None) -> Dict[str, Any]:
+        snap = snap or self.snap()
+        own = int(artist_id) in snap.artists
+        guest = None if own else (snap.guests or {}).get(int(artist_id))
+        meta = snap.artists.get(int(artist_id)) or guest or {}
         name = (info or {}).get("name") or meta.get("name") or ""
+        if own or guest:
+            # the same count getArtists gives and getArtist lists (#2512)
+            album_count = self.page_album_count(artist_id, snap)
+        else:
+            album_count = len(self.appears_on(artist_id))
         return {"id": sid(ARTIST, artist_id), "name": name, "coverArt": sid(ARTIST, artist_id),
-                "albumCount": int(meta.get("albums") or 0), "starred": self.starred.get((ARTIST, int(artist_id))),
+                "albumCount": album_count, "starred": self.starred.get((ARTIST, int(artist_id))),
                 "userRating": self.ratings.get((ARTIST, int(artist_id))),
                 "musicBrainzId": (info or {}).get("musicbrainz_id") or None,
-                "sortName": sort_key(meta.get("sort_name") or name), "roles": ["albumartist"]}
+                "sortName": sort_key(meta.get("sort_name") or name),
+                "roles": ["albumartist"] if own else ["artist"]}
 
     def artist_index(self) -> List[Dict[str, Any]]:
         """[{name: letter, artist: [ArtistID3]}] for getArtists."""
         snap = self.snap()
         groups: Dict[str, List[Tuple[str, int, Dict[str, Any]]]] = {}
-        for aid, meta in snap.artists.items():
+        # album artists and the artists credited only on songs (#2512)
+        for aid, meta in list(snap.artists.items()) + list(self.guest_artists(snap).items()):
             name = meta.get("name") or ""
             key = sort_key(meta.get("sort_name") or name)
             groups.setdefault(index_letter(meta.get("sort_name") or name), []).append((key, aid, meta))
@@ -551,7 +735,7 @@ class Library:
             items = sorted(groups[letter], key=lambda x: (x[0], x[1]))
             out.append({"name": letter, "artist": [{
                 "id": sid(ARTIST, aid), "name": meta.get("name") or "", "coverArt": sid(ARTIST, aid),
-                "albumCount": int(meta.get("albums") or 0), "starred": self.starred.get((ARTIST, aid)),
+                "albumCount": self.page_album_count(aid, snap), "starred": self.starred.get((ARTIST, aid)),
                 "userRating": self.ratings.get((ARTIST, aid)), "sortName": key} for key, aid, meta in items]})
         return out
 
@@ -680,18 +864,21 @@ class Library:
         """(artist ids, album ids, track ids). an empty query is the whole
         library, paged, the way apps sync it."""
         snap = self.snap()
+        # album artists and the artists credited only on songs (#2512)
+        everyone = {**self.guest_artists(snap), **snap.artists}
         q = (query or "").strip().strip('"').strip()
         if q in ("", "*"):
-            artists = sorted(snap.artists, key=lambda a: (sort_key(snap.artists[a].get("sort_name")
-                                                                    or snap.artists[a]["name"]), a))
+            artists = sorted(everyone, key=lambda a: (sort_key(everyone[a].get("sort_name")
+                                                               or everyone[a]["name"]), a))
             return (artists[artist_offset:artist_offset + artist_count],
                     [a.id for a in snap.by_id_order[album_offset:album_offset + album_count]],
                     self.all_songs_page(song_offset, song_count))
         from core.library2.song_search import fold
         fq = fold(q.rstrip("*"))
-        artists = [aid for aid, meta in snap.artists.items() if fq in meta["folded"]]
-        artists.sort(key=lambda a: (not snap.artists[a]["folded"].startswith(fq),
-                                    sort_key(snap.artists[a]["name"]), a))
+        artists = [aid for aid, meta in everyone.items() if fq in meta["folded"]]
+        # an album artist before a guest of the same name, then name order
+        artists.sort(key=lambda a: (not everyone[a]["folded"].startswith(fq), a not in snap.artists,
+                                    sort_key(everyone[a]["name"]), a))
         albums = [a for a in snap.albums if fq in a.ft or fq in a.fa]
         albums.sort(key=lambda a: (fq not in a.ft, not a.ft.startswith(fq), sort_key(a.title), a.id))
         songs = self.search_songs(fq, song_count, song_offset) if song_count > 0 else []

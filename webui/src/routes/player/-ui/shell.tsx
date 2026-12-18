@@ -32,26 +32,33 @@ export const ACCENT_PALETTE: Record<PlayerAccentColor, { rgb: string; lightRgb: 
   rose: { rgb: '244, 63, 94', lightRgb: '251, 113, 133' },
   crimson: { rgb: '239, 68, 68', lightRgb: '248, 113, 113' },
 };
+import { AddToVideoPlaylistHost } from './add-to-video-playlist';
 import { PlayerBootOverlay } from './boot-loader';
 import { ContextMenuHost } from './context-menu';
 import { BackIcon, CamcorderIcon, ChevronIcon, ExitIcon, GearIcon, MoreIcon } from './icons';
 import { ItemInfoHost } from './item-info';
 import { AddToPlaylistHost } from './music/add-to-playlist';
+import { AdventureHost } from './music/sonic-adventure';
 import { NoticeHost } from './notice';
 import { NotificationBell } from './notifications';
 import { useNowPlaying } from './now-playing';
+import { FourKAskHost } from './playback/fourk-ask';
 import { MusicView } from './playback/music-view';
 import { usePlayerSync } from './playback/presence';
 import { ReminderBell } from './playback/reminders';
+import { ResumeAsk } from './playback/resume';
 import { ServerOrderHost } from './playback/server-orders';
 import { TransportBar } from './playback/transport-bar';
 import { ChannelBanner } from './playback/tuner';
 import { VideoPlayer } from './playback/video-player';
 import s from './player.module.css';
 import { gateNeeded, ProfileChip, WhoGate } from './profiles';
+import { RatePromptHost } from './ratings/rate-prompt';
+import { RateSheetHost } from './ratings/rate-sheet';
 import { Search } from './search';
 import { NAV, NAV_GROUPS, useSections, type NavEntry } from './sections';
 import { Sheet } from './sheet';
+import { SendSheetHost } from './social/send-sheet';
 import { focusFirstIn, useSpatialNav } from './use-spatial-nav';
 
 const TOP_LEVEL_PATHS = new Set([
@@ -66,10 +73,12 @@ const TOP_LEVEL_PATHS = new Set([
   '/player/podcasts',
   '/player/audiobooks',
   '/player/watchlist',
+  '/player/ratings',
   '/player/watching',
   '/player/downloads',
   '/player/admin-users',
   '/player/collections',
+  '/player/video-playlists',
   '/player/settings',
   '/player/home-videos',
 ]);
@@ -559,12 +568,19 @@ export function PlayerShell({ profileId }: { profileId: number | null }) {
       </main>
       {nowPlaying ? <TransportBar /> : null}
       <VideoPlayer />
+      <ResumeAsk />
       <MusicView />
       <ChannelBanner />
       <NoticeHost />
       <ServerOrderHost />
+      <FourKAskHost />
       <ReminderBell />
       <AddToPlaylistHost />
+      <AdventureHost />
+      <AddToVideoPlaylistHost />
+      <SendSheetHost />
+      <RatePromptHost />
+      <RateSheetHost />
       <ContextMenuHost />
       <ItemInfoHost />
       {gate && profiles ? (

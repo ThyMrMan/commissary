@@ -8,9 +8,15 @@
 process.env.TZ = 'America/Los_Angeles';
 
 import '@testing-library/jest-dom/vitest';
+import { configure } from '@testing-library/react';
 import { afterAll, afterEach, beforeAll, beforeEach, vi } from 'vitest';
 
 import { HttpResponse, http, server } from './src/test/msw';
+
+// findBy/waitFor give up after 1s by default. a route test on the 4-core ci
+// runner can take longer than that to render, and failed at random on
+// branches that never touched it. a missing element still fails, just later.
+configure({ asyncUtilTimeout: 5000 });
 
 // Node 26 exposes a global `localStorage` slot whose value may be undefined.
 // Use jsdom's implementation where available and a spec-shaped in-memory
@@ -48,8 +54,22 @@ beforeAll(() => {
   server.listen({ onUnhandledRequest: 'error' });
 });
 
+// a mirrored playlist remembers its sort and status filter (#2511): one
+// test's pick must never open the next test's playlist pre-sorted or
+// pre-filtered. only those keys go, nothing else a test keeps there.
+function forgetPlaylistViewMemory() {
+  for (const store of [window.localStorage, window.sessionStorage]) {
+    if (!store) continue;
+    for (let i = store.length - 1; i >= 0; i -= 1) {
+      const key = store.key(i);
+      if (key?.startsWith('soulsync.mirrored.')) store.removeItem(key);
+    }
+  }
+}
+
 beforeEach(() => {
   restoreLocalStorage();
+  forgetPlaylistViewMemory();
   server.use(
     http.get('/status', () =>
       HttpResponse.json({ media_server: { type: 'plex', connected: true } }),
@@ -67,6 +87,11 @@ beforeEach(() => {
     // field renders. unavailable hides its button; its own tests say otherwise.
     http.get('/api/listen/status', () =>
       HttpResponse.json({ success: true, available: false, reason: 'not in tests' }),
+    ),
+    // a page that hits its error boundary reports it to the server's log
+    // (platform/error-reporting.ts); its own tests check what goes
+    http.post('*/api/help/client-errors', () =>
+      HttpResponse.json({ success: true, logged: true }, { status: 202 }),
     ),
   );
 });

@@ -21,8 +21,14 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from core.video import display_titles
+
 EPISODE_SAMPLE = 10
-RECENT_EPISODES = 40
+RECENT_EPISODES = 50
+# a show's newest episodes the row carries; the rest are counted (new_in_show)
+RECENT_PER_SHOW = 10
+# episode files read looking for RECENT_EPISODES shows, at most
+RECENT_SCAN_MAX = 6000
 YOUTUBE_MAX = 3000
 
 MOVIE_FIELDS = ("id", "title", "year", "runtime_seconds", "content_rating", "rating",
@@ -31,6 +37,43 @@ MOVIE_FIELDS = ("id", "title", "year", "runtime_seconds", "content_rating", "rat
 SHOW_FIELDS = ("id", "title", "year", "network", "content_rating", "rating", "genre_ids",
                "added_at", "has_poster", "has_backdrop", "episode_count", "episodes", "tmdb_id",
                "library_id")
+
+
+# a rating the rows can rank by. tmdb's average on its own counts a title two
+# people gave 10 the same as one a hundred thousand did: the library's Top 10
+# was all 10.0s nobody had heard of (Dec 5: "The Girl in the Woods", 4.5 on
+# IMDb, 10 on tmdb). trakt's average is weighed by its votes toward a middle
+# score and averaged with IMDb's. IMDb alone goes halfway to the middle, and
+# tmdb alone, with nothing to say how many voted, counts for a quarter.
+PRIOR_VOTES = 250
+PRIOR_MEAN = 6.5
+
+
+def trusted_rating(tmdb: Any, imdb: Any = None, trakt: Any = None,
+                   trakt_votes: Any = None) -> Optional[float]:
+    """the rating a card shows and the rows rank by, or None"""
+    try:
+        has_imdb = bool(imdb) and float(imdb) > 0
+        if trakt and trakt_votes and float(trakt) > 0 and int(trakt_votes) > 0:
+            v = int(trakt_votes)
+            weighed = (v * float(trakt) + PRIOR_VOTES * PRIOR_MEAN) / (v + PRIOR_VOTES)
+            return round((weighed + float(imdb)) / 2 if has_imdb else weighed, 1)
+        if has_imdb:
+            # IMDb with no trakt votes beside it: an unreleased or barely seen
+            # title ("WAR (2026)" at 9.0) goes halfway to the middle
+            return round((float(imdb) + PRIOR_MEAN) / 2, 1)
+        if tmdb and float(tmdb) > 0:
+            return round((float(tmdb) + 3 * PRIOR_MEAN) / 4, 1)
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
+def _vote_columns(conn, table: str) -> str:
+    """imdb_rating, trakt_rating, trakt_votes, or NULLs on a database older
+    than those columns"""
+    have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}  # noqa: S608 - fixed names
+    return ", ".join(c if c in have else "NULL" for c in ("imdb_rating", "trakt_rating", "trakt_votes"))
 
 
 def _genre_map(conn, table: str, key: str) -> Dict[int, List[int]]:
@@ -56,16 +99,20 @@ def owned_movies(conn, library_of: LibraryOf = None) -> List[list]:
             WHERE movie_id IS NOT NULL GROUP BY movie_id"""):
         files[r[0]] = (r[1], r[2], r[3])
     genres = _genre_map(conn, "movie_genres", "movie_id")
+    # the title Settings picks to show (#2367); {} keeps the server's
+    shown = display_titles.name_map(conn, "movie")
     out = []
-    for r in conn.execute("""
+    votes = _vote_columns(conn, "movies")
+    for r in conn.execute(f"""
             SELECT id, title, year, runtime_minutes, content_rating, rating, added_at,
                    poster_url IS NOT NULL, backdrop_url IS NOT NULL, studio, tmdb_id,
-                   tmdb_collection_id, tmdb_collection_name
-            FROM movies WHERE has_file = 1"""):
+                   tmdb_collection_id, tmdb_collection_name, {votes}
+            FROM movies WHERE has_file = 1"""):  # noqa: S608 - fixed column names
         file_seconds, file_added, file_path = files.get(r[0], (None, None, None))
         seconds = file_seconds or ((r[3] or 0) * 60) or None
-        out.append([r[0], r[1], r[2], int(seconds) if seconds else None, r[4],
-                    round(r[5], 1) if r[5] else None, genres.get(r[0], []),
+        out.append([r[0], shown.get(r[10], r[1]) if shown else r[1], r[2],
+                    int(seconds) if seconds else None, r[4],
+                    trusted_rating(r[5], r[13], r[14], r[15]), genres.get(r[0], []),
                     file_added or r[6], 1 if r[7] else 0, 1 if r[8] else 0, r[9], r[10],
                     # the franchise (0 means tmdb says none)
                     r[11] or None, r[12] if r[11] else None,
@@ -88,10 +135,11 @@ def owned_shows(conn, sample: int = EPISODE_SAMPLE, library_of: LibraryOf = None
     sample of those episodes as [episode_id, season, episode, seconds, title],
     in airing order."""
     shows: Dict[int, list] = {}
-    for r in conn.execute("""
+    votes = _vote_columns(conn, "shows")
+    for r in conn.execute(f"""
             SELECT id, title, year, network, content_rating, rating, added_at, runtime_minutes,
-                   poster_url IS NOT NULL, backdrop_url IS NOT NULL, tmdb_id
-            FROM shows"""):
+                   poster_url IS NOT NULL, backdrop_url IS NOT NULL, tmdb_id, {votes}
+            FROM shows"""):  # noqa: S608 - fixed column names
         shows[r[0]] = list(r)
     episodes: Dict[int, list] = {}
     for r in conn.execute("""
@@ -100,6 +148,7 @@ def owned_shows(conn, sample: int = EPISODE_SAMPLE, library_of: LibraryOf = None
             ORDER BY show_id, season_number = 0, season_number, episode_number"""):
         episodes.setdefault(r[0], []).append(r)
     genres = _genre_map(conn, "show_genres", "show_id")
+    shown = display_titles.name_map(conn, "show")
     paths: Dict[int, Any] = {}
     if library_of:
         from core.player.libraries import title_paths
@@ -112,43 +161,113 @@ def owned_shows(conn, sample: int = EPISODE_SAMPLE, library_of: LibraryOf = None
         fallback = (s[7] or 0) * 60
         picked = [[e[1], e[2], e[3], ((e[4] or 0) * 60) or fallback or None, e[5] or ""]
                   for e in sample_evenly(eps, sample)]
-        out.append([s[0], s[1], s[2], s[3], s[4], round(s[5], 1) if s[5] else None,
+        out.append([s[0], shown.get(s[10], s[1]) if shown else s[1], s[2], s[3], s[4],
+                    trusted_rating(s[5], s[11], s[12], s[13]),
                     genres.get(show_id, []), s[6], 1 if s[8] else 0, 1 if s[9] else 0,
                     len(eps), picked, s[10],
                     library_of("show", paths.get(show_id)) if library_of else None])
     return out
 
 
-def recent_episodes(conn, limit: int = RECENT_EPISODES) -> List[Dict[str, Any]]:
-    """the newest episode files, newest first, one row per episode. a top-n
-    sort over media_files, then a lookup for just those episodes."""
+def _overlaid(conn, show_ids, season_ids) -> set:
+    """{(kind, id)} of these shows and seasons with an overlay studio poster on
+    them. empty when the overlay tables aren't there"""
+    out = set()
+    for kind, ids in (("show", show_ids), ("season", season_ids)):
+        ids = [int(i) for i in ids if i is not None]
+        if not ids:
+            continue
+        try:
+            for (item_id,) in conn.execute(
+                    "SELECT item_id FROM overlay_apply WHERE kind=? AND item_id IN (%s)"
+                    % ",".join("?" for _ in ids), (kind, *ids)):
+                out.add((kind, int(item_id)))
+        except Exception:   # noqa: BLE001 - no overlay tables: plain posters
+            return out
+    return out
+
+
+def recent_episodes(conn, limit: int = RECENT_EPISODES, per_show: int = RECENT_PER_SHOW,
+                    scan_max: int = RECENT_SCAN_MAX) -> List[Dict[str, Any]]:
+    """the newest episode files, newest first, one row per episode, reaching
+    back far enough to cover the newest ``limit`` shows. the home rows draw one
+    card a show, so a season landing at once used to fill the whole list and
+    leave a handful of cards (Dec 10). each show keeps its ``per_show`` newest
+    episodes; its first row says how many landed in all (``new_in_show``).
+    one top-n read over media_files, stopped at the show past the limit, then
+    a lookup for just the kept episodes."""
     seen: Dict[int, str] = {}
+    counted: set = set()
+    per: Dict[int, int] = {}
     for r in conn.execute("""
-            SELECT episode_id, added_at FROM media_files WHERE episode_id IS NOT NULL
-            ORDER BY added_at DESC LIMIT ?""", (int(limit) * 4,)):
-        if r[0] not in seen:
-            seen[r[0]] = r[1]
-        if len(seen) >= limit:
-            break
+            SELECT mf.episode_id, mf.added_at, e.show_id FROM media_files mf
+            JOIN episodes e ON e.id = mf.episode_id
+            WHERE mf.episode_id IS NOT NULL
+            ORDER BY mf.added_at DESC LIMIT ?""", (int(scan_max),)):
+        episode_id, added_at, show_id = r[0], r[1], r[2]
+        # a second file of the same episode (another version) isn't another episode
+        if episode_id in counted:
+            continue
+        if show_id not in per:
+            if len(per) >= limit:
+                break
+            per[show_id] = 0
+        counted.add(episode_id)
+        per[show_id] += 1
+        if per[show_id] <= per_show:
+            seen[episode_id] = added_at
     if not seen:
         return []
     ids = list(seen)
     rows = {r[0]: r for r in conn.execute(
         """SELECT e.id, e.show_id, s.title, s.content_rating, e.season_number, e.episode_number,
-                  e.title, e.still_url IS NOT NULL, e.runtime_minutes
-           FROM episodes e JOIN shows s ON s.id = e.show_id
+                  e.title, e.still_url IS NOT NULL, e.runtime_minutes,
+                  se.id, se.poster_url IS NOT NULL, e.air_date, e.overview
+           FROM episodes e
+           JOIN shows s ON s.id = e.show_id
+           LEFT JOIN seasons se ON se.show_id = e.show_id AND se.season_number = e.season_number
            WHERE e.id IN (%s)""" % ",".join("?" for _ in ids), ids)}
+    overlaid = _overlaid(conn, {r[1] for r in rows.values()}, {r[9] for r in rows.values() if r[9]})
+    shown: Dict[int, str] = {}
+    names = display_titles.name_map(conn, "show")
+    if names:
+        sids = sorted({r[1] for r in rows.values()})
+        shown = {r[0]: names[r[1]] for r in conn.execute(
+            "SELECT id, tmdb_id FROM shows WHERE id IN (%s)" % ",".join("?" for _ in sids), sids)
+            if r[1] in names}
     out = []
+    firsts: set = set()
     for episode_id in ids:
         r = rows.get(episode_id)
         if r is None:
             continue
-        out.append({"id": r[0], "show_id": r[1], "show_title": r[2], "content_rating": r[3],
+        # the show's newest row carries its count (the rows past per_show included)
+        new_in_show = per.get(r[1], 1) if r[1] not in firsts else None
+        firsts.add(r[1])
+        out.append({"new_in_show": new_in_show, "id": r[0], "show_id": r[1], "show_title": shown.get(r[1], r[2]), "content_rating": r[3],
                     "season_number": r[4], "episode_number": r[5], "title": r[6],
                     "has_still": bool(r[7]), "added_at": seen[episode_id],
                     # the guide airs a new episode as a premiere: it needs its length
-                    "runtime_seconds": (r[8] * 60) if r[8] else None})
+                    "runtime_seconds": (r[8] * 60) if r[8] else None,
+                    "season_id": r[9],
+                    # whether the card shows the season's poster. a show with
+                    # an overlay studio poster shows that one instead, unless
+                    # its season has its own: the badges you made on every
+                    # surface, as plex shows them. every client already falls
+                    # back to the show's poster on false
+                    "has_season_poster": bool(r[10]) and (
+                        ("season", r[9]) in overlaid or ("show", r[1]) not in overlaid),
+                    "air_date": r[11],
+                    "overview": r[12]})
     return out
+
+
+def _clean_yt_avatar(url: Optional[str]) -> Optional[str]:
+    if not url:
+        return None
+    if "yt3.googleusercontent.com/" in url and url.endswith("=s0"):
+        return url[:-3] + "=s512"
+    return url
 
 
 def downloaded_youtube(conn, limit: int = YOUTUBE_MAX) -> List[Dict[str, Any]]:
@@ -164,25 +283,36 @@ def downloaded_youtube(conn, limit: int = YOUTUBE_MAX) -> List[Dict[str, Any]]:
     for start in range(0, len(ids), 500):
         chunk = ids[start:start + 500]
         for r in conn.execute(
-                "SELECT youtube_id, duration, thumbnail_url FROM youtube_channel_videos "
+                "SELECT youtube_id, duration, thumbnail_url, view_count FROM youtube_channel_videos "
                 "WHERE youtube_id IN (%s)" % ",".join("?" for _ in chunk), chunk):
-            found[r[0]] = (r[1], r[2])
-    titles = {r[0]: r[1] for r in conn.execute("SELECT channel_id, title FROM youtube_channel_meta")}
+            found[r[0]] = (r[1], r[2], r[3])
+    chan_meta = {
+        r[0]: (r[1], _clean_yt_avatar(r[2]))
+        for r in conn.execute("SELECT channel_id, title, avatar_url FROM youtube_channel_meta")
+    }
     out = []
     for vid, entry in ledger:
-        duration, thumb = found.get(vid, (None, None))
+        duration, thumb, view_count = found.get(vid, (None, None, None))
+        ch_title, ch_avatar = chan_meta.get(entry.get("channel_id") or "", (None, None))
         out.append({"id": vid, "youtube_id": vid, "title": entry.get("title") or "",
                     "duration_seconds": youtube.parse_duration(duration),
                     "published_at": entry.get("published_at"),
                     "thumbnail_url": youtube.thumbnail(vid, thumb or entry.get("poster_url")),
                     "channel_id": entry.get("channel_id"),
-                    "channel_title": titles.get(entry.get("channel_id") or ""),
+                    "channel_title": ch_title,
+                    "channel_avatar": ch_avatar,
+                    "season_poster": f"/api/player/youtube-poster/{vid}",
+                    "view_count": view_count,
+                    "quality": entry.get("quality"),
                     "added_at": entry.get("completed_at")})
     return out
 
 
 def read_all(conn, sees_movies: bool, sees_shows: bool, sees_youtube: bool,
              library_of: LibraryOf = None) -> Dict[str, Any]:
+    # titles added since the last pass get their names in the background
+    if display_titles.read_mode(conn):
+        display_titles.maybe_backfill()
     return {
         "genres": genre_names(conn) if (sees_movies or sees_shows) else {},
         "movies": owned_movies(conn, library_of) if sees_movies else [],

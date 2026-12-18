@@ -4,10 +4,13 @@ import time
 from typing import Optional, Dict, Any
 from datetime import datetime, timedelta
 from utils.logging_config import get_logger
+from utils.log_context import item_ident, with_job
 from database.music_database import MusicDatabase
 from core.musicbrainz_service import MusicBrainzService
 from core.worker_utils import interruptible_sleep
+from core import outage
 from core.library2.worker_support import owned_album_titles, provider_id_conflict
+from core.item_clock import ItemClock
 
 logger = get_logger("musicbrainz_worker")
 
@@ -83,6 +86,9 @@ def _album_titles_of_wishlist(conn, album: str, artist: str) -> list:
 class MusicBrainzWorker:
     """Background worker for enriching library with MusicBrainz IDs"""
 
+    # timed, for the tasks view (core/item_clock.py)
+    current_item = ItemClock()
+
     def __init__(self, database: MusicDatabase, app_name: str = "SoulSync", app_version: str = "1.0", contact_email: str = ""):
         self.db = database
         self.mb_service = MusicBrainzService(database, app_name, app_version, contact_email)
@@ -108,6 +114,8 @@ class MusicBrainzWorker:
         # (album, artist) -> (time, (group, unread)): the rows of one wishlist
         # album share one track-list check (_match_wishlist_album)
         self._wishlist_verdicts: Dict[tuple, tuple] = {}
+        # wishlist answers whose save failed: saved again next pass (#2601)
+        self._unsaved_wishlist: Dict[Any, tuple] = {}
 
         # Retry configuration
         self.retry_days = 30  # Retry 'not_found' items after 30 days
@@ -192,6 +200,13 @@ class MusicBrainzWorker:
                 # Check if paused
                 if self.paused:
                     interruptible_sleep(self._stop_event, 1)
+                    continue
+
+                # musicbrainz is paused for an outage: its calls fail at once and every
+                # item would read as not found. wait it out
+                if outage.blocked('musicbrainz'):
+                    self.current_item = None
+                    interruptible_sleep(self._stop_event, 2)
                     continue
 
                 # Clear previous item before getting next
@@ -447,6 +462,7 @@ class MusicBrainzWorker:
             verdicts[key] = (time.time(), (group, unread))
         return group, unread
 
+    @with_job("musicbrainz", item_ident)
     def _process_item(self, item: Dict[str, Any]):
         """Process a single item (artist, album, or track)"""
         try:
@@ -584,23 +600,20 @@ class MusicBrainzWorker:
                     self.stats['not_found'] += 1
 
             elif item_type == 'wishlist':
-                group = item.get('release_group') or None
-                unread = False
-                if not group and item.get('album'):
-                    group, unread = self._match_wishlist_album(item)
-                if group:
-                    self.mb_service.update_wishlist_release_group(item_id, group, 'matched')
-                    self.stats['matched'] += 1
-                    logger.info(f"Matched wishlist album '{item_name}' → release group {group}")
-                elif unread:
-                    # the track list could not be read: ask again later
-                    # rather than calling the album unknown
-                    self.mb_service.update_wishlist_release_group(item_id, None, 'error')
-                    self.stats['errors'] += 1
+                # a result whose save failed last time is saved again as it
+                # is: musicbrainz isn't asked twice for an answer already had
+                held = self._unsaved_wishlist.pop(item_id, None) if hasattr(self, '_unsaved_wishlist') else None
+                if held is not None:
+                    group, status = held
                 else:
-                    self.mb_service.update_wishlist_release_group(item_id, None, 'not_found')
-                    self.stats['not_found'] += 1
-                    logger.debug(f"No release group for wishlist album '{item_name}'")
+                    group = item.get('release_group') or None
+                    unread = False
+                    if not group and item.get('album'):
+                        group, unread = self._match_wishlist_album(item)
+                    # unread: the track list could not be read, ask again
+                    # later rather than calling the album unknown
+                    status = 'matched' if group else ('error' if unread else 'not_found')
+                self._save_wishlist_result(item_id, item_name, group, status)
 
             elif item_type == 'track':
                 # The artist pass runs before tracks (priority 1), so the
@@ -632,6 +645,12 @@ class MusicBrainzWorker:
                     self.mb_service.update_track_mbid(
                         item_id, result['mbid'], 'matched',
                         recording_disambiguation=result.get('recording_disambiguation'))
+                    # every artist MusicBrainz credits on the recording: the
+                    # credit evidence (the search hit carries it; a cached
+                    # match is fetched by id)
+                    from core.library2.provider_credits import keep_match_credits
+                    keep_match_credits(self.db, 'track', item_id, 'musicbrainz', result['mbid'],
+                                       artists=result.get('artist_credit'))
                     self.stats['matched'] += 1
                     logger.info(f"Matched track '{item_name}' → MBID: {result['mbid']}")
                 else:
@@ -659,6 +678,35 @@ class MusicBrainzWorker:
                     self.mb_service.update_track_mbid(item['id'], None, 'error')
             except Exception as e2:
                 logger.error(f"Error updating item status: {e2}")
+
+    _UNSAVED_PAUSE_S = 5
+
+    def _save_wishlist_result(self, item_id, item_name, group, status):
+        """store a wishlist row's answer, and only call it matched once it is
+        saved (#2601: "Matched" was logged right after the write failed with
+        database is locked). an answer that couldn't be saved is held and
+        saved again on the next pass, after a short pause so a busy database
+        isn't asked again at once; the row stays unmarked meanwhile, so
+        nothing is lost or called done"""
+        if not self.mb_service.update_wishlist_release_group(item_id, group, status):
+            if not hasattr(self, '_unsaved_wishlist'):
+                self._unsaved_wishlist = {}
+            self._unsaved_wishlist[item_id] = (group, status)
+            self.stats['errors'] += 1
+            logger.warning("Wishlist album '%s': %s, but the database was busy and it wasn't saved. "
+                           "Saving it again shortly.",
+                           item_name, f"release group {group}" if group else status.replace('_', ' '))
+            interruptible_sleep(self._stop_event, self._UNSAVED_PAUSE_S)
+            return False
+        if status == 'matched':
+            self.stats['matched'] += 1
+            logger.info(f"Matched wishlist album '{item_name}' → release group {group}")
+        elif status == 'error':
+            self.stats['errors'] += 1
+        else:
+            self.stats['not_found'] += 1
+            logger.debug(f"No release group for wishlist album '{item_name}'")
+        return True
 
     def _count_pending_items(self) -> int:
         """Count how many items still need processing"""

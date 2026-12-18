@@ -66,6 +66,25 @@ def _norm_seed_mode(value: Any) -> str:
     return "client" if str(value or "").strip().lower() == "client" else "soulsync"
 
 
+MAX_ALT_TITLE_COUNTRIES = 3
+
+
+def normalize_countries(value: Any) -> list:
+    """ISO country codes ('FR', 'DE'), each once, at most three. a stored
+    JSON list or a comma string; anything else is none"""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            value = value.split(",")
+    out: list = []
+    for c in value if isinstance(value, (list, tuple)) else []:
+        code = str(c or "").strip().upper()
+        if len(code) == 2 and code.isalpha() and code not in out:
+            out.append(code)
+    return out[:MAX_ALT_TITLE_COUNTRIES]
+
+
 def load(db) -> dict:
     return {
         "download_mode": normalize_mode(db.get_setting("download_mode")),
@@ -90,10 +109,31 @@ def load(db) -> dict:
         # A usenet/torrent download the client failed: blocklist that release
         # and grab the next one the profile ranks, arr style. On by default.
         "redownload_failed": (db.get_setting("redownload_failed") or "1") != "0",
+        # #2502 (Cleanuparr parity): a .torrent holding a program or shortcut
+        # is refused before it reaches the client. On by default: it only
+        # ever refuses a download
+        "block_unsafe_files": (db.get_setting("block_unsafe_files") or "1") != "0",
+        # a download under this speed (KB/s), or with an ETA past this many
+        # hours, for half an hour straight goes to the next release. 0 = off
+        # (both default off)
+        "slow_min_kbps": _norm_slow(db.get_setting("slow_min_kbps"), 100000),
+        "slow_max_eta_hours": _norm_slow(db.get_setting("slow_max_eta_hours"), 24 * 30),
         # off: Specials (season 0) are not hunted, except a show that is all
         # specials. see VideoDatabase._apply_specials_policy
         "monitor_specials": (db.get_setting("monitor_specials") or "1") != "0",
+        # search a title under the name these countries know it by as well
+        # (TMDB's per-country titles, #2367). empty = off
+        "alt_title_countries": normalize_countries(db.get_setting("alt_title_countries")),
     }
+
+
+def _norm_slow(value: Any, cap: int) -> int:
+    """a whole number from 0 (off) to ``cap``"""
+    try:
+        n = int(float(value))
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(cap, n))
 
 
 def save(db, body: Any) -> dict:
@@ -118,6 +158,15 @@ def save(db, body: Any) -> dict:
                        remove_completed.normalize(body.get("usenet_remove_completed")))
     if "redownload_failed" in body:
         db.set_setting("redownload_failed", "1" if body.get("redownload_failed") else "0")
+    if "block_unsafe_files" in body:
+        db.set_setting("block_unsafe_files", "1" if body.get("block_unsafe_files") else "0")
+    if "slow_min_kbps" in body:
+        db.set_setting("slow_min_kbps", str(_norm_slow(body.get("slow_min_kbps"), 100000)))
+    if "slow_max_eta_hours" in body:
+        db.set_setting("slow_max_eta_hours", str(_norm_slow(body.get("slow_max_eta_hours"), 24 * 30)))
+    if "alt_title_countries" in body:
+        db.set_setting("alt_title_countries",
+                       json.dumps(normalize_countries(body.get("alt_title_countries"))))
     if "monitor_specials" in body:
         before = (db.get_setting("monitor_specials") or "1") != "0"
         after = bool(body.get("monitor_specials"))

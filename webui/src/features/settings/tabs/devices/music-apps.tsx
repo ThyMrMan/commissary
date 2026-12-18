@@ -20,6 +20,7 @@ import {
   Card,
   CopyValue,
   FieldLine,
+  More,
   Note,
   Row,
   Select,
@@ -119,7 +120,12 @@ export function MusicAppsCard({ opened, onMade }: { opened: number; onMade: () =
                   options={info.profiles.map((p) => ({ value: String(p.id), label: p.name }))}
                 />
               </Row>
-              <Row label="Name" htmlFor="music-app-name" help="So you can tell it apart later.">
+              <Row
+                field
+                label="Name"
+                htmlFor="music-app-name"
+                help="So you can tell it apart later."
+              >
                 <TextField
                   id="music-app-name"
                   value={name}
@@ -148,7 +154,14 @@ export function MusicAppsCard({ opened, onMade }: { opened: number; onMade: () =
         ) : null}
         {made ? <ShownApp app={made} onDone={() => setMade(null)} /> : null}
       </div>
-      {info ? <Serving info={info} onSaved={() => void load()} /> : null}
+      {info ? (
+        <More
+          label="How music apps are served"
+          names="converting, media servers, Daily Mixes, on the fly"
+        >
+          <Serving info={info} onSaved={() => void load()} />
+        </More>
+      ) : null}
     </Card>
   );
 }
@@ -218,7 +231,10 @@ function Serving({ info, onSaved }: { info: MusicApps; onSaved: () => void }) {
           id="music-app-format"
           value={info.transcode_format}
           onChange={(e) => void save({ transcode_format: e.target.value })}
-          options={info.formats.map((f) => ({ value: f, label: f === 'opus' ? 'Opus' : 'MP3' }))}
+          options={info.formats.map((f) => ({
+            value: f,
+            label: f === 'opus' ? 'Opus' : f === 'aac' ? 'AAC (best for iPhone apps)' : 'MP3',
+          }))}
         />
       </Row>
       <Row
@@ -247,6 +263,84 @@ function Serving({ info, onSaved }: { info: MusicApps; onSaved: () => void }) {
           />
         </Row>
       ))}
+      <Row
+        label="Show Daily Mixes as playlists"
+        htmlFor="music-app-daily-mixes"
+        help="Each profile's Daily Mixes from Discover show in its music apps as read-only playlists. Turn this off if you sync them to your media server instead, so they don't show twice."
+        more="More Discover lists, like On Repeat, your blends, the mood mixes and Because You Listen To, come to your apps from Playlists, Add playlist, SoulSync Discovery. They renew every day."
+      >
+        <Switch
+          id="music-app-daily-mixes"
+          checked={info.show_daily_mixes !== false}
+          onChange={(e) => void save({ show_daily_mixes: e.target.checked })}
+        />
+      </Row>
+      <Row
+        label="Show unowned songs and stream on the fly"
+        htmlFor="music-app-otf-enabled"
+        help="Show songs from mirrored or discover playlists and search results even when not in your library yet, downloading a temporary copy when played."
+      >
+        <Switch
+          id="music-app-otf-enabled"
+          checked={Boolean(info.on_the_fly_enabled)}
+          onChange={(e) => void save({ on_the_fly_enabled: e.target.checked })}
+        />
+      </Row>
+      {info.on_the_fly_enabled ? (
+        <>
+          <Row
+            label="Keep temporary files for"
+            htmlFor="music-app-otf-ttl"
+            help="Temporary on-the-fly files are cleaned up after this many days unless replayed, starred, or added to a playlist."
+          >
+            <Select
+              id="music-app-otf-ttl"
+              value={String(info.on_the_fly_ttl_days ?? 7)}
+              onChange={(e) => void save({ on_the_fly_ttl_days: Number(e.target.value) })}
+              options={[
+                { value: '1', label: '1 day' },
+                { value: '3', label: '3 days' },
+                { value: '7', label: '7 days' },
+                { value: '14', label: '14 days' },
+                { value: '30', label: '30 days' },
+              ]}
+            />
+          </Row>
+          <Row
+            label="Show missing album tracks"
+            htmlFor="music-app-otf-missing-tracks"
+            help="An album's tracks you don't have show in it too, and stream on the fly like any unowned song. Off, an album shows only what you have."
+          >
+            <Switch
+              id="music-app-otf-missing-tracks"
+              checked={info.show_missing_album_tracks === true}
+              onChange={(e) => void save({ show_missing_album_tracks: e.target.checked })}
+            />
+          </Row>
+          <Row
+            label="Show artists and albums you don't have"
+            htmlFor="music-app-otf-catalogue"
+            help="Search lists artists and albums from Deezer too, an artist's page lists every release with their top songs, and an album you don't have plays on the fly. Opening one never downloads anything or changes your Watchlist."
+          >
+            <Switch
+              id="music-app-otf-catalogue"
+              checked={info.show_unowned_catalogue === true}
+              onChange={(e) => void save({ show_unowned_catalogue: e.target.checked })}
+            />
+          </Row>
+          <Row
+            label="Promote appreciated songs to wishlist"
+            htmlFor="music-app-otf-promote"
+            help="When you replay, star, or add an on-the-fly song to a playlist, add it to the wishlist so your main download source grabs a permanent high-quality copy."
+          >
+            <Switch
+              id="music-app-otf-promote"
+              checked={info.on_the_fly_promote_wishlist !== false}
+              onChange={(e) => void save({ on_the_fly_promote_wishlist: e.target.checked })}
+            />
+          </Row>
+        </>
+      ) : null}
     </div>
   );
 }

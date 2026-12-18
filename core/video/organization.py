@@ -14,6 +14,8 @@ Settings (persisted as JSON in video.db ``video_settings['organization']``):
   - ``replace_existing``    : upgrade-replace a worse copy already in the library
   - ``transfer_mode``       : 'copy' (reclaim source unless torrent) | 'move'
   - ``carry_subtitles``     : bring sibling .srt/.ass alongside the video
+  - ``torrent_hardlinks``   : a seeding torrent's file goes into the library as a
+                              hardlink (no second copy on disk), a copy when it can't
 
 Template tokens
   Movies:   $title $titlefirst $year $quality $resolution $source $codec $edition
@@ -45,6 +47,7 @@ import os
 import re
 from typing import Any
 
+from core.text.colons import COLON_MODES, replace_colons
 from core.video.library_paths import sanitize, source_label
 
 DEFAULTS = {
@@ -61,6 +64,9 @@ DEFAULTS = {
     # for shows a metadata agent can match, and YouTube channels aren't on TVDB,
     # so those folders never indexed (the "Plex isn't picking it up" report).
     "youtube_template": "$channel/Season $year/$channel - $sxe - $title",
+    # #2466: what $resolution says per resolution ({"2160p": "4K"}). empty
+    # keeps the file's own, so nothing already named reads as misnamed
+    "resolution_labels": {},
     # what a ':' in a title becomes (SeadogsBooty): file systems refuse it, so it
     # was always dropped ("Dexter Resurrection"). delete keeps that, so nothing
     # already named reads as misnamed after an update.
@@ -69,6 +75,9 @@ DEFAULTS = {
     "replace_existing": True,
     "transfer_mode": "copy",
     "carry_subtitles": True,
+    # radarr's "use hardlinks instead of copy": a torrent keeps seeding the
+    # same file the library plays, so it doesn't take the disk twice
+    "torrent_hardlinks": True,
     "save_artwork": True,    # nfo + artwork sidecars on by default (cheap, local) — best-in-class
     "write_nfo": True,
     "download_subtitles": True,    # on by default for new imports: fetches from the subtitle providers (external, rate-limited)
@@ -95,7 +104,14 @@ DEFAULTS = {
     # echoed back by the settings page (same echo pattern as
     # subtitle_provider_order) so a settings save never wipes them.
     "whisper_enabled": False,         # transcribe locally as a last resort
-    "whisper_model": "small",          # tiny | base | small (allowlisted)
+    "whisper_model": "small",          # tiny .. large-v3-turbo (allowlisted, see WHISPER_MODELS)
+    "whisper_device": "auto",          # auto (the gpu when ctranslate2 sees one) | cpu | cuda
+    # ai subtitles queue: hours a wanted language waits for a human subtitle
+    # before whisper makes one, whether background jobs wait while someone
+    # watches, and the cpu threads a job may use (0 = all cores but one)
+    "ai_subs_wait_hours": 24,
+    "ai_subs_pause_while_watching": True,
+    "ai_subs_threads": 0,
     "whisper_model_downloaded": False,
     "whisper_model_path": "",
     "whisper_model_size_bytes": 0,
@@ -119,7 +135,6 @@ DEFAULTS = {
 }
 
 _TRANSFER_MODES = ("copy", "move")
-COLON_MODES = ("delete", "dash", "space_dash_space", "smart")
 
 # The pre-$sxe default (see youtube_template above) — recognised and upgraded at
 # render time so existing saved settings get the Plex-indexable naming too.
@@ -127,7 +142,38 @@ _LEGACY_YOUTUBE_TEMPLATE = "$channel/Season $year/$channel - $date - $title"
 
 
 def default_settings() -> dict:
-    return dict(DEFAULTS)
+    d = dict(DEFAULTS)
+    d["resolution_labels"] = {}
+    return d
+
+
+# the resolutions a label can be set for, by quality_eval's rank
+RESOLUTION_KEYS = ("2160p", "1080p", "720p", "480p")
+_RANK_KEY = {4: "2160p", 3: "1080p", 2: "720p", 1: "480p"}
+_LABEL_JUNK = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+
+
+def clean_resolution_labels(raw: Any) -> dict:
+    """{key: label} for the keys above; a label can't hold a path separator
+    (it would make a folder) or anything a file name can't, and is kept short"""
+    out = {}
+    if isinstance(raw, dict):
+        for key in RESOLUTION_KEYS:
+            label = _LABEL_JUNK.sub("", str(raw.get(key) or "")).strip()[:24].strip()
+            if label:
+                out[key] = label
+    return out
+
+
+def _with_resolution_label(values: dict, settings: Any) -> dict:
+    """$resolution as the user labels it (#2466), the file's own otherwise"""
+    labels = (settings or {}).get("resolution_labels") if isinstance(settings, dict) else None
+    res = values.get("resolution")
+    if not labels or not res:
+        return values
+    from core.video.quality_eval import resolution_rank
+    label = labels.get(_RANK_KEY.get(resolution_rank(res), ""))
+    return dict(values, resolution=label) if label else values
 
 
 def normalize(raw: Any) -> dict:
@@ -143,10 +189,12 @@ def normalize(raw: Any) -> dict:
     # unlike the others, blank is a real value here: no anime template of its own
     if isinstance(raw.get("anime_episode_template"), str):
         d["anime_episode_template"] = raw["anime_episode_template"].strip()
+    if "resolution_labels" in raw:
+        d["resolution_labels"] = clean_resolution_labels(raw.get("resolution_labels"))
     sb = str(raw.get("youtube_sponsorblock") or "").strip().lower()
     if sb in ("off", "mark", "remove"):
         d["youtube_sponsorblock"] = sb
-    for key in ("verify_with_ffprobe", "replace_existing", "carry_subtitles",
+    for key in ("verify_with_ffprobe", "replace_existing", "carry_subtitles", "torrent_hardlinks",
                 "save_artwork", "write_nfo", "download_subtitles", "recycle_deletes",
                 "youtube_embed_subs"):
         if key in raw:
@@ -228,6 +276,16 @@ def normalize(raw: Any) -> dict:
         _wm = valid_model_name(raw.get("whisper_model"))
         if _wm is not None:
             d["whisper_model"] = _wm
+    if str(raw.get("whisper_device") or "").strip().lower() in ("auto", "cpu", "cuda"):
+        d["whisper_device"] = str(raw.get("whisper_device")).strip().lower()
+    if "ai_subs_pause_while_watching" in raw:
+        d["ai_subs_pause_while_watching"] = bool(raw.get("ai_subs_pause_while_watching"))
+    for _key, _lo, _hi in (("ai_subs_wait_hours", 0, 720), ("ai_subs_threads", 0, 64)):
+        if _key in raw:
+            try:
+                d[_key] = max(_lo, min(_hi, int(raw.get(_key))))
+            except (TypeError, ValueError):
+                pass
     if "whisper_model_downloaded" in raw:
         d["whisper_model_downloaded"] = bool(raw.get("whisper_model_downloaded"))
     if "whisper_model_path" in raw:
@@ -246,12 +304,93 @@ def normalize(raw: Any) -> dict:
 
 def load(db) -> dict:
     raw = db.get_setting("organization")
+    settings = default_settings()
     if raw:
         try:
-            return normalize(json.loads(raw))
+            settings = normalize(json.loads(raw))
         except (ValueError, TypeError):
             pass
-    return default_settings()
+    naming = _library_naming(db)
+    if naming:
+        settings[LIBRARY_NAMING_KEY] = naming
+    return settings
+
+
+# #2466: libraries with templates of their own, read with the settings so
+# every renderer gets them without being told. a file's library is the one
+# whose folder it's filed under (render_path's root), the same answer for
+# the importer, mass rename and the naming check, so they can't disagree
+LIBRARY_NAMING_KEY = "_library_naming"
+
+
+def _library_naming(db) -> list:
+    try:
+        from core.video.libraries import list_libraries
+        libs = list_libraries(db)
+    except Exception:   # noqa: BLE001 - no libraries: the templates in Settings
+        return []
+    out = []
+    for lib in libs or []:
+        own = (lib.get("options") or {}).get("naming") or {}
+        path = str(lib.get("path") or "").strip()
+        if own and path:
+            out.append({"path": path, "kind": lib.get("kind"), "templates": dict(own)})
+    return out
+
+
+def _path_key(path: Any) -> str:
+    text = os.path.normpath(str(path or "").strip()).replace("\\", "/").rstrip("/")
+    return text.lower() if os.name == "nt" else text
+
+
+def library_of(settings: Any, root: Any) -> dict | None:
+    """the library with templates of its own that ``root`` is filed under
+    (its folder, or a folder inside it), the deepest one; None for the rest"""
+    libs = (settings or {}).get(LIBRARY_NAMING_KEY) if isinstance(settings, dict) else None
+    key = _path_key(root) if root else ""
+    if not libs or not key:
+        return None
+    best = None
+    for lib in libs:
+        base = _path_key(lib.get("path"))
+        if base and (key == base or key.startswith(base + "/")):
+            if best is None or len(base) > len(_path_key(best.get("path"))):
+                best = lib
+    return best
+
+
+def for_root(settings: Any, root: Any) -> dict:
+    """the settings a file filed under ``root`` is named by: its library's
+    own templates over the ones in Settings. an anime show keeps the anime
+    template (for_series_type), its library's anime one when it has one"""
+    if not isinstance(settings, dict):
+        return settings
+    lib = library_of(settings, root)
+    if lib is None:
+        return settings
+    own = lib.get("templates") or {}
+    out = dict(settings)
+    if own.get("movie_template"):
+        out["movie_template"] = own["movie_template"]
+    if settings.get(_ANIME_KEY):
+        if own.get("anime_episode_template"):
+            out["episode_template"] = own["anime_episode_template"]
+    elif own.get("episode_template"):
+        out["episode_template"] = own["episode_template"]
+    return out
+
+
+def templates_in_use(settings: Any, kind: Any) -> list:
+    """every template a ``kind`` ('movie' or anything else for episodes) may
+    be named by: Settings' and each library's own. for the questions asked
+    before naming (does any template need the imdb id, the absolute number)"""
+    settings = settings if isinstance(settings, dict) else {}
+    movie = str(kind or "").lower() == "movie"
+    keys = ("movie_template",) if movie else ("episode_template", "anime_episode_template")
+    out = [str(settings.get(k) or "") for k in keys]
+    for lib in settings.get(LIBRARY_NAMING_KEY) or []:
+        out += [str((lib.get("templates") or {}).get(k) or "") for k in keys]
+    return [t for t in out if t]
 
 
 def save(db, raw: Any) -> dict:
@@ -317,11 +456,18 @@ def for_series_type(settings: Any, series_type: Any) -> dict:
     Everything that renders or reads the episode template takes these, so
     one swap covers the importer, mass rename and the naming check. Any
     other show's settings come back as they were given, not copied."""
-    anime = str((settings or {}).get("anime_episode_template") or "").strip() \
-        if isinstance(settings, dict) else ""
-    if not anime or str(series_type or "").strip().lower() != "anime":
+    if not isinstance(settings, dict) or str(series_type or "").strip().lower() != "anime":
         return settings
-    return dict(settings, episode_template=anime)
+    anime = str(settings.get("anime_episode_template") or "").strip()
+    own_anime = any((lib.get("templates") or {}).get("anime_episode_template")
+                    for lib in settings.get(LIBRARY_NAMING_KEY) or [])
+    if not anime and not own_anime:
+        return settings
+    # marked, so a library's own anime template can take over by root (#2466)
+    out = dict(settings, **{_ANIME_KEY: True})
+    if anime:
+        out["episode_template"] = anime
+    return out
 
 
 def languages_unknown(scope: Any, fields: dict, settings: Any) -> bool:
@@ -456,26 +602,6 @@ def _youtube_values(f: dict) -> dict:
     }
 
 
-def replace_colons(text: Any, mode: Any = "delete") -> str:
-    """A title's colons the way the user picked, before the path is sanitised
-    (which drops any colon left). delete: "Dexter Resurrection"; dash:
-    "Dexter- Resurrection"; space_dash_space: "Dexter - Resurrection"; smart:
-    a colon followed by a space reads as " - ", one between characters (a
-    time, "12:30") as "-"."""
-    s = str(text if text is not None else "")
-    if ":" not in s:
-        return s
-    mode = str(mode or "delete").strip().lower()
-    if mode == "dash":
-        return s.replace(":", "-")
-    if mode == "space_dash_space":
-        return re.sub(r"\s*:\s*", " - ", s)
-    if mode == "smart":
-        s = re.sub(r"\s*:(?:\s+|$)", " - ", s)
-        return s.replace(":", "-")
-    return s
-
-
 def render_template(template: Any, values: dict, colon: Any = "delete", brace: Any = None) -> str:
     """Substitute ``$token`` / ``${token}`` from ``values`` into ``template``. Each
     value is path-sanitised first (so a title with '/' can't spawn a folder), and
@@ -531,12 +657,15 @@ _SERIES_TOKEN = re.compile(r"\$(?:\{series\}|series(?![A-Za-z0-9_]))|\{[^{}]*Ser
                            re.I)
 
 
-def episode_folders_below_series(settings: Any, fields: dict) -> list | None:
+_ANIME_KEY = "_anime"
+
+
+def episode_folders_below_series(settings: Any, fields: dict, root: Any = None) -> list | None:
     """The episode template's folders BELOW the series folder, rendered and tidied
     for ``fields`` (the default template gives ['Season 03']). None when no
     folder segment of the template carries $series, i.e. there is no series
     folder to place a new episode under. The file name is never included."""
-    settings = settings if isinstance(settings, dict) else {}
+    settings = for_root(settings if isinstance(settings, dict) else {}, root)
     tmpl = settings.get("episode_template") or DEFAULTS["episode_template"]
     folders = str(tmpl).split("/")[:-1]
     # the FIRST folder naming the series is the series folder: a season folder
@@ -544,7 +673,7 @@ def episode_folders_below_series(settings: Any, fields: dict) -> list | None:
     idx = next((i for i, seg in enumerate(folders) if _SERIES_TOKEN.search(seg)), None)
     if idx is None:
         return None
-    values = _episode_values(fields if isinstance(fields, dict) else {})
+    values = _with_resolution_label(_episode_values(fields if isinstance(fields, dict) else {}), settings)
     out = []
     from core.commissary.naming import token_set   # Commissary: {Token} season folders too
     brace = token_set("episode", fields if isinstance(fields, dict) else {})
@@ -559,17 +688,17 @@ def render_path(scope: Any, root: Any, fields: dict, settings: Any, ext: Any) ->
     """Render the destination for a finished download from the user's templates.
     Returns ``{"dir", "filename", "path"}`` (same shape as ``library_paths.plan_path``).
     An unsupported scope falls back to a flat drop so a file is never lost."""
-    settings = settings if isinstance(settings, dict) else {}
-    fields = fields if isinstance(fields, dict) else {}
     root = str(root or "")
+    settings = for_root(settings if isinstance(settings, dict) else {}, root)
+    fields = fields if isinstance(fields, dict) else {}
     sc = str(scope or "").lower()
 
     if sc == "movie":
         tmpl = settings.get("movie_template") or DEFAULTS["movie_template"]
-        values = _movie_values(fields)
+        values = _with_resolution_label(_movie_values(fields), settings)
     elif sc == "episode":
         tmpl = settings.get("episode_template") or DEFAULTS["episode_template"]
-        values = _episode_values(fields)
+        values = _with_resolution_label(_episode_values(fields), settings)
     elif sc == "youtube":
         tmpl = settings.get("youtube_template") or DEFAULTS["youtube_template"]
         # Saved settings snapshot the default, so simply changing DEFAULTS would
@@ -596,5 +725,6 @@ def render_path(scope: Any, root: Any, fields: dict, settings: Any, ext: Any) ->
 __all__ = [
     "DEFAULTS", "default_settings", "normalize", "load", "save",
     "render_template", "render_path", "episode_folders_below_series", "for_series_type",
+    "for_root", "library_of", "templates_in_use", "LIBRARY_NAMING_KEY",
     "COLON_MODES", "replace_colons",
 ]

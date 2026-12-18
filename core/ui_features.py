@@ -42,6 +42,14 @@ FEATURES: List[Dict[str, Any]] = [
     {"id": "discover", "label": "Discover",
      "desc": "Picks, mixes and new music made from what you play.",
      "group": "music", "pages": ["discover"]},
+    # the pages up top of discover, one switch each. they live under discover
+    # (its switcher, its permission), so with discover off they go too
+    {"id": "charts", "label": "Charts",
+     "desc": "The most played songs and albums in your country.",
+     "group": "music", "pages": ["charts"], "parent": "discover"},
+    {"id": "news", "label": "News",
+     "desc": "Music news and the stories about your artists.",
+     "group": "music", "pages": ["news"], "parent": "discover"},
     {"id": "playlists", "label": "Playlist sync",
      "desc": "Mirror playlists from Spotify, Tidal, YouTube and more onto your server.",
      "group": "music", "pages": ["sync"]},
@@ -93,6 +101,7 @@ FEATURES: List[Dict[str, Any]] = [
 ]
 
 FEATURE_IDS = tuple(f["id"] for f in FEATURES)
+_PARENT = {f["id"]: f["parent"] for f in FEATURES if f.get("parent")}
 
 GROUPS = [
     {"id": "music", "label": "Music"},
@@ -105,7 +114,7 @@ GROUPS = [
 # list people asked for in #1909 (download, library, follow artists,
 # discover, playlists for plexamp). import stays because it's the inbox:
 # downloads the auto-import can't identify wait there, hiding it strands them.
-SIMPLE_KEEPS = ("discover", "playlists", "import")
+SIMPLE_KEEPS = ("discover", "charts", "news", "playlists", "import")
 PRESETS: Dict[str, List[str]] = {
     "full": [],
     "simple": [fid for fid in FEATURE_IDS if fid not in SIMPLE_KEEPS],
@@ -141,11 +150,11 @@ def preset_for(off: Iterable[str]) -> str:
 
 
 def hidden_pages(off: Iterable[str]) -> List[str]:
-    """every page id the off features own."""
+    """every page id the off features own. a page under a parent goes with it."""
     off_set = set(normalize_off(list(off)))
     pages: List[str] = []
     for f in FEATURES:
-        if f["id"] in off_set:
+        if f["id"] in off_set or f.get("parent") in off_set:
             pages.extend(p for p in f["pages"] if p not in pages)
     return pages
 
@@ -164,8 +173,8 @@ def off_from_purposes(purposes: Iterable[str]) -> List[str]:
     if "video" not in picked and "youtube" not in picked:
         off.append("video")
     if "music" not in picked:
-        off.extend(["discover", "playlists", "explorer", "import", "stats",
-                    "music_videos", "sample_studio"])
+        off.extend(["discover", "charts", "news", "playlists", "explorer",
+                    "import", "stats", "music_videos", "sample_studio"])
     return normalize_off(off)
 
 
@@ -269,6 +278,11 @@ def offered(profile: Optional[Dict[str, Any]]) -> List[str]:
     for f in FEATURES:
         if f["id"] in fixed:
             continue
+        # charts and news ride on discover's permission, not their own
+        # page, so they're offered when discover is (checked below)
+        if f.get("parent"):
+            out.append(f["id"])
+            continue
         # only the pages on a side this profile has
         pages = [p for p in f["pages"]
                  if sides == "both" or ("video" if p.startswith("video-") else "music") == sides]
@@ -280,7 +294,8 @@ def offered(profile: Optional[Dict[str, Any]]) -> List[str]:
         if isinstance(allowed, list) and pages and not any(p in allowed for p in pages):
             continue
         out.append(f["id"])
-    return out
+    return [fid for fid in out
+            if not _PARENT.get(fid) or _PARENT[fid] in out]
 
 
 def load_default(db) -> Dict[str, Any]:
@@ -573,7 +588,11 @@ def default_payload(db) -> Dict[str, Any]:
 # says so. the video side already has its own master switch for its jobs
 # (and ships paused), so this covers the two spoken-word sides.
 
-BACKGROUND_FEATURES = ("podcasts", "audiobooks")
+# the parts whose install-wide jobs an admin can pause once every profile hid
+# them. video too (#2523): a music-only install kept scanning the jellyfin
+# video libraries, making preview thumbnails and hunting skip markers because
+# the video side inherits the music server's address
+BACKGROUND_FEATURES = ("podcasts", "audiobooks", "video")
 _PAUSED_KEY = "ui_features_paused"
 
 
@@ -586,6 +605,10 @@ def feature_for_automation(auto: Optional[Dict[str, Any]]) -> Optional[str]:
         return "audiobooks"
     if "podcast" in action or "podcast" in trigger:
         return "podcasts"
+    # every video automation (scans, wishlist hunting, rss, collections,
+    # overlays, repair) is video_*
+    if action.startswith("video_") or trigger.startswith("video_"):
+        return "video"
     return None
 
 
@@ -609,7 +632,14 @@ def everyone_hid(db, feature: str) -> bool:
         return False
     if not profiles or any("allowed_pages" not in p for p in profiles):
         return False
-    return all(_profile_hides(db, p, feature) for p in profiles)
+    # the people who use soulsync. the guest has no choices of its own (made
+    # with nothing hidden, it follows what the admins allow), and a disabled
+    # profile can't sign in: counting them meant no pause ever took effect on
+    # an install that has a guest, podcasts and audiobooks too (#2523)
+    people = [p for p in profiles if not p.get("is_guest") and not p.get("disabled")]
+    if not people:
+        return False
+    return all(_profile_hides(db, p, feature) for p in people)
 
 
 def load_paused(db) -> List[str]:
@@ -633,6 +663,12 @@ def set_paused(db, feature: str, paused: bool) -> List[str]:
     db.set_metadata(_PAUSED_KEY, json.dumps(clean))
     if load_paused(db) != clean:
         raise RuntimeError("couldn't save the background pause")
+    if feature == "video":
+        try:
+            from core.video import background_gate
+            background_gate.forget()
+        except Exception:  # noqa: BLE001 - the cache times out on its own
+            logger.debug("video pause cache not cleared", exc_info=True)
     return clean
 
 
@@ -643,6 +679,57 @@ def background_paused(db, feature: Optional[str]) -> bool:
     if feature not in BACKGROUND_FEATURES:
         return False
     return feature in load_paused(db) and everyone_hid(db, feature)
+
+
+_SETUP_PAUSE_KEY = "ui_features_paused_from_setup"
+
+
+def pause_from_setup(db, purposes: Any, *, video_in_use: bool = False,
+                     force: bool = False) -> List[str]:
+    """setup said music only: pause the video side's background jobs (#2523,
+    "music only" kept scanning the jellyfin video libraries).
+
+    only ever pauses video, never unpauses anything and never touches
+    podcasts or audiobooks (an admin's own #1909 pauses stand). it leaves video
+    alone when video is in use (``video_in_use``: a video server or folder set
+    on purpose, or wishlist / watchlist / request rows) or when any admin still
+    shows Movies & TV. the pause itself only bites while every profile hides it.
+
+    without ``force`` it runs once per install (the first boot after the update,
+    for installs whose setup came before it): an admin who unpauses later stays
+    unpaused. ``force`` is setup itself finishing. returns what it paused."""
+    if not isinstance(purposes, (list, tuple)):
+        return []
+    try:
+        if not force and db.get_metadata(_SETUP_PAUSE_KEY):
+            return []
+    except Exception:  # noqa: BLE001 - unreadable: don't guess
+        return []
+
+    def done(paused: List[str]) -> List[str]:
+        try:
+            db.set_metadata(_SETUP_PAUSE_KEY, "1")
+        except Exception:  # noqa: BLE001 - it runs again next boot, which is harmless
+            logger.debug("setup pause mark not saved", exc_info=True)
+        return paused
+
+    picked = {str(p) for p in purposes}
+    if picked & {"video", "youtube"} or video_in_use:
+        return done([])
+    try:
+        admins = [p for p in (db.get_all_profiles() or []) if p.get("is_admin")]
+        if any(not _profile_hides(db, p, "video") for p in admins):
+            return done([])   # an admin still has Movies & TV on: they use it
+    except Exception:  # noqa: BLE001 - unknown: leave video running
+        return done([])
+    if "video" in load_paused(db):
+        return done([])
+    try:
+        set_paused(db, "video", True)
+    except Exception:  # noqa: BLE001 - the picker can still pause it
+        logger.warning("couldn't pause video from setup", exc_info=True)
+        return done([])
+    return done(["video"])
 
 
 def background_state(db) -> Dict[str, Dict[str, bool]]:
@@ -677,5 +764,5 @@ __all__ = ["FEATURES", "FEATURE_IDS", "GROUPS", "PRESETS", "normalize_off", "pre
            "is_locked", "set_locked", "reset", "profile_payload", "default_payload",
            "admin_set_off", "own_off", "carry_over_2157", "save_admin_off", "admin_lock", "reset_own", "admin_payload",
            "BACKGROUND_FEATURES", "feature_for_automation", "everyone_hid", "load_paused",
-           "set_paused", "background_paused", "background_state",
+           "set_paused", "background_paused", "background_state", "pause_from_setup",
            "payload"]

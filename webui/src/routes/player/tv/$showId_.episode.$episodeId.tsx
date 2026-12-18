@@ -2,23 +2,34 @@ import { useQuery } from '@tanstack/react-query';
 import { createFileRoute } from '@tanstack/react-router';
 import { useMemo, useState } from 'react';
 
+import type { PlayOptions } from '../-engine/engine';
+
+import { resumeFrom } from '../-engine/resume';
 import { remaining, runtime, shortDate } from '../-lib/format';
 import { backdropSet, stillSet, WIDE_SIZES } from '../-lib/images';
 import { episodeItems } from '../-lib/play-items';
+import { playSearch, usePlayOnArrival } from '../-lib/play-on-arrival';
 import { backdropUrl, fraction, posterUrl } from '../-lib/rails';
 import { rankVersions, resolutionLabel } from '../-lib/video';
 import { progressLookupQuery, showDetailQuery, showFilesQuery } from '../-player.api';
+import { ChaptersRow } from '../-ui/chapters-row';
 import { Comments } from '../-ui/comments';
 import { MoreButton } from '../-ui/context-menu';
 import { DetailLayout, InfoPanel, Section } from '../-ui/detail';
-import { Art, Badge, Hero, PlayButton, PlayerLink, VerdictBadge, styles as s } from '../-ui/kit';
+import { Art, Badge, Hero, PlayerLink, ResumePlay, VerdictBadge, styles as s } from '../-ui/kit';
 import { NotFound, NotPartOfProfile } from '../-ui/not-part';
 import { playItems } from '../-ui/playback/use-player';
+import { RateButton } from '../-ui/ratings/rate-sheet';
+import { ServerReviews } from '../-ui/ratings/reviews-section';
+import { HeroRating } from '../-ui/ratings/title-rating';
+import { titleReport } from '../-ui/report-issue';
 import { useSections } from '../-ui/sections';
 import { Facts } from '../-ui/video-facts';
 import { CastRow, VersionPicker } from '../-ui/video-parts';
 
 export const Route = createFileRoute('/player/tv/$showId_/episode/$episodeId')({
+  // ?play=1: the manager's Play button (#2525)
+  validateSearch: playSearch,
   component: EpisodePage,
 });
 
@@ -27,6 +38,7 @@ function EpisodePage() {
   const params = Route.useParams();
   const showId = Number(params.showId);
   const episodeId = Number(params.episodeId);
+  const { play: playNow } = Route.useSearch();
 
   const detail = useQuery({
     ...showDetailQuery(showId),
@@ -81,6 +93,17 @@ function EpisodePage() {
   });
 
   const [selectedFileId, setSelectedFileId] = useState<number | undefined>(undefined);
+  const arrivalOwned = !!located && located.entry.ep.owned !== false;
+  usePlayOnArrival(
+    playNow,
+    show && arrivalOwned
+      ? () => {
+          const queue = episodeItems(show, show.seasons ?? [], episodeId);
+          if (queue.length) playItems(queue, 0);
+        }
+      : undefined,
+    !sections.video || detail.isError || (!!show && !arrivalOwned),
+  );
 
   if (!sections.video) return <NotPartOfProfile what="Movies and TV" />;
   if (detail.isLoading)
@@ -107,12 +130,13 @@ function EpisodePage() {
     .slice()
     .sort((a, b) => (a.season_number || 999) - (b.season_number || 999));
 
-  const playThis = (fileId?: number) => {
+  const resumeAt = resumeFrom(row);
+  const playThis = (fileId?: number, options?: PlayOptions) => {
     const queue = episodeItems(show, sortedSeasons, ep.id);
     if (!queue.length) return;
     const pick = fileId ?? activeFile?.id;
     if (pick) queue[0] = { ...queue[0], part: String(pick) };
-    playItems(queue);
+    playItems(queue, 0, options);
   };
 
   const still = ep.has_still ? stillSet(ep.id) : null;
@@ -144,27 +168,41 @@ function EpisodePage() {
           </>
         }
         badges={
-          <div className={s.badges}>
-            {ep.watched ? <Badge tone="yes">Watched</Badge> : null}
-            {!owned ? <Badge>Not in your library</Badge> : null}
-            {activeFile?.resolution ? (
-              <Badge>{resolutionLabel(activeFile.resolution)}</Badge>
-            ) : null}
-            {activeFile?.playable ? (
-              <VerdictBadge
-                verdict={activeFile.playable.verdict}
-                reasons={activeFile.playable.reasons}
-              />
-            ) : null}
-          </div>
+          <>
+            <div className={s.badges}>
+              {ep.watched ? <Badge tone="yes">Watched</Badge> : null}
+              {!owned ? <Badge>Not in your library</Badge> : null}
+              {activeFile?.resolution ? (
+                <Badge>{resolutionLabel(activeFile.resolution)}</Badge>
+              ) : null}
+              {activeFile?.playable ? (
+                <VerdictBadge
+                  verdict={activeFile.playable.verdict}
+                  reasons={activeFile.playable.reasons}
+                />
+              ) : null}
+            </div>
+            <HeroRating
+              kind="episode"
+              id={String(ep.id)}
+              meta={{ title: ep.title || code, subtitle: show.title }}
+            />
+          </>
         }
         overview={ep.overview}
         actions={
           <>
-            <PlayButton
-              label={resumePos !== undefined ? 'Resume' : 'Play'}
-              onPlay={owned ? () => playThis() : undefined}
+            <ResumePlay
+              at={resumeAt}
+              onPlay={
+                owned ? (from) => playThis(undefined, from ? { from } : undefined) : undefined
+              }
               why="This episode isn't in your library yet."
+            />
+            <RateButton
+              kind="episode"
+              id={String(ep.id)}
+              meta={{ title: ep.title || code, subtitle: show.title }}
             />
             {prev ? (
               <PlayerLink
@@ -202,11 +240,13 @@ function EpisodePage() {
                 owned,
                 download: owned ? { type: 'episode', id: String(ep.id) } : null,
                 info: owned ? { type: 'episode', id: String(ep.id) } : null,
-                report: {
-                  entityType: 'episode',
-                  entityId: ep.id,
-                  title: `${show.title} · ${ep.title ?? 'Episode'}`,
-                },
+                report: titleReport(
+                  'episode',
+                  ep.id,
+                  `${show.title} · ${ep.title ?? 'Episode'}`,
+                  epFiles,
+                  activeFile?.id,
+                ),
               })}
             />
           </>
@@ -224,6 +264,16 @@ function EpisodePage() {
                   onChange={(fid) => setSelectedFileId(fid)}
                 />
               </Section>
+            ) : null}
+
+            {activeFile ? (
+              <ChaptersRow
+                itemType="episode"
+                itemId={String(ep.id)}
+                part={activeFile.id}
+                duration={seconds}
+                onPlayAt={(t) => playThis(undefined, { startAt: t })}
+              />
             ) : null}
 
             <Section title={`More in ${entry.seasonName}`}>
@@ -292,6 +342,12 @@ function EpisodePage() {
             </Section>
 
             <CastRow cast={show.cast} />
+            <ServerReviews
+              kind="episode"
+              id={String(ep.id)}
+              title={ep.title || code}
+              meta={{ title: ep.title || code, subtitle: show.title }}
+            />
             <Comments itemType="episode" itemId={String(ep.id)} title={`${show.title} · ${code}`} />
           </>
         }

@@ -57,6 +57,9 @@ def summary(p: Dict[str, Any]) -> Dict[str, Any]:
         "image_url": p.get("image_url") or None,
         "cover_tiles": _tiles(p.get("cover_tiles")),
         "updated_at": p.get("updated_at") or p.get("mirrored_at"),
+        # shared with you by someone else: your role on it and whose it is
+        "role": p.get("shared_role") or "owner",
+        "shared_by": p.get("shared_by") or None,
     }
 
 
@@ -66,6 +69,7 @@ def list_for(db: Any, profile_id: int) -> Dict[str, List[Dict[str, Any]]]:
     something to listen to, so they stay out."""
     rows = db.get_mirrored_playlists(profile_id=int(profile_id), is_request_list=False,
                                      backfill_covers=False) or []
+    rows = list(rows) + _shared(db, profile_id)
     shelf = [summary(p) for p in rows]
     yours = sorted((p for p in shelf if p["kind"] == "yours"),
                    key=lambda p: str(p["updated_at"] or ""), reverse=True)
@@ -75,27 +79,55 @@ def list_for(db: Any, profile_id: int) -> Dict[str, List[Dict[str, Any]]]:
     return {"yours": yours, "mirrored": mirrored}
 
 
+def _shared(db: Any, profile_id: int) -> List[Dict[str, Any]]:
+    """the playlists other profiles shared with this one, among "yours"."""
+    from core.playlists import collab
+    try:
+        pairs = collab.shared_with(db, profile_id)
+        with db._get_connection() as conn:
+            faces = collab._profiles(conn, [p.get("profile_id") for p, _role in pairs])
+    except Exception:  # noqa: BLE001 - the shelf still has the profile's own
+        logger.warning("shared playlists unavailable for profile %s", profile_id, exc_info=True)
+        return []
+    out = []
+    for p, role in pairs:
+        face = faces.get(int(p.get("profile_id") or 1)) or {}
+        out.append({**p, "shared_role": role, "shared_by": face.get("name")})
+    return out
+
+
 def playable_ids(conn, ids: Iterable[int], *, scope: Any, hide_explicit: bool) -> Set[int]:
     """which of ``ids`` this profile may play: the may_play_track rule, one
     query per batch instead of one per song"""
-    from core.library2.sql_util import owned_sql
-    from core.library_scope import library_scope
-    from core.subsonic.library import _has_overrides, track_explicit_sql
-    wanted = sorted({int(i) for i in ids if i is not None})
-    out: Set[int] = set()
-    if not wanted:
-        return out
-    with library_scope(scope):
-        hidden = f" AND NOT {track_explicit_sql('t', 'al', _has_overrides(conn))}" if hide_explicit else ""
-        owned = owned_sql("track", "t")
-        for i in range(0, len(wanted), BATCH):
-            chunk = wanted[i:i + BATCH]
-            marks = ",".join("?" * len(chunk))
-            rows = conn.execute(
-                f"SELECT t.id FROM lib2_tracks t JOIN lib2_albums al ON al.id = t.album_id "
-                f"WHERE t.id IN ({marks}) AND {owned}{hidden}", chunk).fetchall()
-            out.update(int(r[0]) for r in rows)
-    return out
+    from core.profile_visibility import rules_for, visible_ids
+    rules = rules_for(hide_explicit=hide_explicit, music_scope=scope)
+    return visible_ids("track", ids, rules=rules, music_conn=conn, require_owned=True)
+
+
+def shown_rows(conn, rows: List[Dict[str, Any]], kind: str, *, hide_explicit: bool) -> List[Dict[str, Any]]:
+    """the library lists without what this profile hides: a song that's
+    explicit (or on an explicit release), an album that's explicit, after the
+    user's overrides. the lists showed them to a kids profile and the stream
+    then refused them (403), so a tap did nothing and a queue stopped dead.
+    ``kind`` is "song", "album", or "artist"; rows carry ``id``"""
+    if not hide_explicit or not rows:
+        return rows
+    from core.profile_visibility import filter_rows, rules_for
+    rules = rules_for(hide_explicit=hide_explicit)
+    return filter_rows(kind, rows, id_key="id", rules=rules, music_conn=conn)
+
+
+def playable_shuffle(conn, count: int, *, scope: Any, hide_explicit: bool, rng: Any = None) -> List[int]:
+    """"shuffle my library" for this profile: songs from all over the
+    library, only ones it may play (a kids profile hides explicit songs, a
+    profile with its own library plays only that). the stream refuses the
+    rest, and the app's queue stopped dead on the first one. draws extra so
+    a filtered draw still fills"""
+    from core.library2.queries import shuffle_song_ids
+    count = max(1, min(int(count), 500))
+    drawn = shuffle_song_ids(conn, count=min(500, count * 2), rng=rng)
+    ok = playable_ids(conn, drawn, scope=scope, hide_explicit=hide_explicit)
+    return [i for i in drawn if i in ok][:count]
 
 
 def _facts(conn, ids: Iterable[int]) -> Dict[int, Dict[str, Any]]:
@@ -184,10 +216,22 @@ def detail(db: Any, profile_id: int, playlist_id: int, *, scope: Any,
     """one of the profile's playlists with its songs, each with the library
     track it plays (or none) and whether this profile can play it. None:
     not this profile's playlist."""
+    from core.playlists import collab
     p = db.get_mirrored_playlist(int(playlist_id), profile_id=int(profile_id))
-    if not p or p.get("is_request_list"):
+    role = None
+    if not p:
+        # one shared with this profile plays here too
+        p = db.get_mirrored_playlist(int(playlist_id))
+        role = collab.role_of(db, p, profile_id) if p else None
+        if role not in collab.MEMBER_ROLES:
+            return None
+    if p.get("is_request_list"):
         return None
-    rows = db.get_mirrored_playlist_tracks(int(playlist_id), profile_id=int(profile_id)) or []
+    owner = int(p.get("profile_id") or 1)
+    rows = db.get_mirrored_playlist_tracks(int(playlist_id), profile_id=owner) or []
+    if role and hide_explicit:
+        # the owner's explicit songs don't even show by name to a kids member
+        collab.mask_explicit(db, rows)
     ids, ok, explicit, facts = _matched(db, rows, scope=scope, hide_explicit=hide_explicit,
                                         playlist_id=playlist_id)
     songs = []
@@ -213,6 +257,10 @@ def detail(db: Any, profile_id: int, playlist_id: int, *, scope: Any,
             # why it can't play: "explicit" (hidden for this profile) or "missing"
             "unplayable": None if playable else ("explicit" if (n - 1) in explicit else "missing"),
         })
+    if role:
+        with db._get_connection() as conn:
+            face = collab._profiles(conn, [owner]).get(owner) or {}
+        p = {**p, "shared_role": role, "shared_by": face.get("name")}
     out = summary(p)
     out.update({"songs": songs, "duration_ms": total_ms, "hides_explicit": bool(hide_explicit),
                 "playable_count": sum(1 for s in songs if s["track_id"] is not None)})

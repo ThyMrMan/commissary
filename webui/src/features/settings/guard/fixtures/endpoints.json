@@ -100,6 +100,35 @@
     "success": true,
     "codes": []
   },
+  "/api/devices/remote-access": {
+    "success": true,
+    "verdict": {
+      "state": "blocked",
+      "title": "No, not from outside your home",
+      "words": "Your internet provider shares one public address between many homes (CGNAT).",
+      "reasons": [{ "id": "cgnat", "words": "CGNAT" }],
+      "via": []
+    },
+    "router": { "ip": "100.72.18.4", "method": "upnp", "kind": "cgnat" },
+    "public_ip": "81.2.69.160",
+    "upnp": { "enabled": false, "active": false, "internal_port": 8443 },
+    "tailscale": {
+      "state": "missing",
+      "ips": [],
+      "dns_name": "",
+      "source": "none",
+      "cli": false,
+      "peers": [],
+      "peer_count": 0,
+      "urls": []
+    },
+    "tunnel": { "url": "", "check": null },
+    "require_login": false,
+    "env": { "docker": true, "os": "linux" },
+    "web_port": 8008,
+    "tls_port": 8443,
+    "probe": null
+  },
   "/api/devices/server": {
     "success": true,
     "lookup_id": "ae0396a668c30000000000000000000000000000000000000000000000000000",
@@ -325,6 +354,45 @@
         "id": "caa"
       }
     ]
+  },
+  "/api/giveback": {
+    "acoustid": {
+      "message": "",
+      "ready": false
+    },
+    "counts": {
+      "acoustid": {
+        "present": 0,
+        "rejected": 0,
+        "skipped": 0,
+        "submitted": 0
+      },
+      "isrc": {
+        "present": 0,
+        "rejected": 0,
+        "skipped": 0,
+        "submitted": 0
+      }
+    },
+    "last": {},
+    "last_at": null,
+    "musicbrainz": {
+      "available": true,
+      "connected": false,
+      "message": "",
+      "username": ""
+    },
+    "running": false,
+    "success": true,
+    "switches": {
+      "acoustid": false,
+      "isrc": false,
+      "releases": false
+    }
+  },
+  "/api/giveback/releases": {
+    "releases": [],
+    "success": true
   },
   "/api/metasync": {
     "local_key_set": true,
@@ -3669,6 +3737,56 @@
     "navidrome_username": "listener",
     "success": true
   },
+  "/api/download-clients/routing": {
+    "libraries": [
+      {
+        "key": "music",
+        "media_type": "music",
+        "name": "Music",
+        "overrides": {}
+      },
+      {
+        "key": "audiobooks",
+        "media_type": "audiobooks",
+        "name": "Audiobooks",
+        "overrides": {}
+      },
+      {
+        "key": "video_library:2",
+        "media_type": "video",
+        "name": "Movies 4K",
+        "overrides": {
+          "torrent_client_id": "deluge-4k"
+        }
+      }
+    ],
+    "success": true,
+    "torrent": [
+      {
+        "id": "default",
+        "is_default": true,
+        "name": "Default (qbittorrent)",
+        "type": "qbittorrent",
+        "url": "http://qbit:8080"
+      },
+      {
+        "id": "deluge-4k",
+        "is_default": false,
+        "name": "4K Deluge",
+        "type": "deluge",
+        "url": "http://deluge:8112"
+      }
+    ],
+    "usenet": [
+      {
+        "id": "default",
+        "is_default": true,
+        "name": "Default (sabnzbd)",
+        "type": "sabnzbd",
+        "url": "http://sab:8080"
+      }
+    ]
+  },
   "/api/prowlarr/indexers": {
     "indexers": [
       {
@@ -3689,6 +3807,15 @@
   },
   "/api/qobuz/auth/status": {
     "authenticated": false
+  },
+  "/api/readmeabook/status": {
+    "enabled": false,
+    "handled": [],
+    "success": true
+  },
+  "/api/readmeabook/users": {
+    "success": true,
+    "users": []
   },
   "/api/quality-profile": {
     "profile": {
@@ -3835,6 +3962,20 @@
   },
   "/api/requests/music/counts": {
     "pending": 2,
+    "success": true
+  },
+  "/api/secondary-library": {
+    "check": {},
+    "rules": {
+      "active": false,
+      "album_titles": [],
+      "enabled": false,
+      "genres": [],
+      "match_holiday": true,
+      "name": "Holiday",
+      "path": "",
+      "problem": ""
+    },
     "success": true
   },
   "/api/server-activity/settings": {
@@ -4021,6 +4162,16 @@
     "tmdb_api_key": "tmdbkey",
     "tvdb_api_key": "",
     "watch_region": "JP"
+  },
+  "/api/video/stream-folders": {
+    "counts": {
+      "ok": 2
+    },
+    "paths": [
+      "/mnt/streams"
+    ],
+    "problems": [],
+    "success": true
   },
   "/api/video/import/folder/settings": {
     "auto": true,
@@ -4250,6 +4401,12 @@
       "token": "************"
     }
   },
+  "/api/video/subtitles/ai/jobs?active=1": {
+    "available": true,
+    "jobs": [],
+    "watching": false,
+    "why": null
+  },
   "/api/video/subtitles/whisper/status": {
     "download": {
       "state": "idle"
@@ -4258,21 +4415,38 @@
     "downloaded_at": "2026-11-01T10:00:00",
     "enabled": true,
     "engine": true,
+    "hardware": {
+      "cuda": false,
+      "summary": "CPU, 8 cores, 16 GB"
+    },
+    "installed": [
+      "base"
+    ],
     "model": "base",
     "models": {
       "base": {
+        "bench": {
+          "device": "cpu",
+          "speed": 10.5
+        },
         "blurb": "balanced",
-        "label": "base"
+        "disk_bytes": 145000000,
+        "installed": true,
+        "label": "base",
+        "size_bytes": 145000000
       },
       "small": {
         "blurb": "best, slower",
-        "label": "small"
+        "label": "small",
+        "size_bytes": 486000000
       },
       "tiny": {
         "blurb": "fastest, rough",
-        "label": "tiny"
+        "label": "tiny",
+        "size_bytes": 78000000
       }
     },
+    "recommended": "small",
     "size_bytes": 145000000
   },
   "/api/weather": {
@@ -4291,6 +4465,18 @@
     "success": true,
     "units": "fahrenheit"
   },
+  "/api/library/v2/lyrics/whisper/status": {
+    "active_model": "base",
+    "available": true,
+    "enabled": false,
+    "engine": true,
+    "ffmpeg": true,
+    "installed_models": [
+      "base"
+    ],
+    "reason": "",
+    "success": true
+  },
   "/api/ytdlp/status": {
     "behind": true,
     "installed": "2026.11.01",
@@ -4308,5 +4494,36 @@
       "authenticated": false,
       "free_installed": true
     }
+  },
+  "/api/library/v2/tag-health": {
+    "success": true,
+    "score": 96,
+    "grade": "A",
+    "badge": "perfect",
+    "total_albums": 40,
+    "total_tracks": 420,
+    "open_issue_count": 0,
+    "summary": "No open tag issues",
+    "categories": []
+  },
+  "/api/library/v2/presets/managed-library": {
+    "success": true,
+    "preset_id": "managed_library",
+    "title": "Managed library",
+    "description": "Turns on recommended defaults. Every option stays switchable.",
+    "total": 1,
+    "already_set_count": 1,
+    "fully_applied": true,
+    "settings": [
+      {
+        "key": "repair.jobs.album_tag_consistency.enabled",
+        "label": "Album tag consistency",
+        "category": "repair",
+        "description": "Align album tags across tracks.",
+        "target_value": true,
+        "current_value": true,
+        "already_set": true
+      }
+    ]
   }
 }

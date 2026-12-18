@@ -56,6 +56,12 @@ class _FakeID3Tags:
     def getall(self, _key):
         return []
 
+    def delall(self, key):
+        self.added = [frame for frame in self.added if frame.kind != key]
+
+    def __contains__(self, key):
+        return key in self.keys()
+
     def keys(self):
         return [frame.kind for frame in self.added]
 
@@ -363,7 +369,7 @@ def test_embed_source_ids_writes_musicbrainz_release_year_and_updates_album_year
         def match_artist(self, artist):
             return {"mbid": "artist-mbid"}
 
-        def match_release(self, album, artist):
+        def match_release(self, album, artist, **_kw):
             return {"mbid": "release-mbid"}
 
     audio = _FakeAudio()
@@ -438,7 +444,7 @@ def test_musicbrainz_release_lookup_failure_does_not_poison_cache(monkeypatch):
         def match_artist(self, artist):
             return {"mbid": "artist-mbid"}
 
-        def match_release(self, album, artist):
+        def match_release(self, album, artist, **_kw):
             self.release_calls += 1
             if self.release_calls == 1:
                 raise requests.RequestException("temporary MusicBrainz outage")
@@ -699,7 +705,7 @@ def _build_mb_genre_test(monkeypatch, *, recording_genres, release_genres, artis
         def match_artist(self, a):
             return {"mbid": "artist-mbid"}
 
-        def match_release(self, album, artist):
+        def match_release(self, album, artist, **_kw):
             return {"mbid": "release-mbid"}
 
     service = _FakeMBService()

@@ -45,6 +45,8 @@ import { audioLabel, codecLabel, formatBytes, pad2, rangeLabel, resolutionTone }
 import { invalidate, picked, showData, togglePicked } from './library-store';
 import { bridge, refreshPage } from './library-tab';
 import { DeleteDialog, RenameDialog, RenumberDialog } from './manage-dialogs';
+import { findMarkersNow } from './markers-api';
+import { episodeHref, openInPlayer, seasonHref, useShowPlayable } from './play-in-player';
 import s from './video-library.module.css';
 
 declare global {
@@ -331,7 +333,8 @@ function EpisodeExtraPanel({
 function DownloadState({ download, done }: { download?: EpisodeDownload; done: boolean }) {
   if (done) return <span className="vd-ep-dl-txt vd-ep-dl-txt--done">✓ Downloaded</span>;
   if (!download) return null;
-  const pct = Math.max(0, Math.min(100, download.progress || 0));
+  // whole percents: the client reports a float, 13.585403100876306% on the row (#2398)
+  const pct = Math.round(Math.max(0, Math.min(100, download.progress || 0)));
   const label =
     download.status === 'downloading'
       ? `${pct}%`
@@ -357,6 +360,8 @@ interface RowContext {
   library: ShowLibrary | null;
   canDownload: boolean;
   nextUp: EpisodeListProps['nextUp'];
+  /** this profile can play the show in soulsync's player (#2525) */
+  playable: boolean;
 }
 
 function EpisodeRow({
@@ -584,7 +589,20 @@ function EpisodeRow({
               }}
             />
           ) : null}
-          <span className="vd-ep-thumb-ic">▶</span>
+          {ctx.playable && isLibrary && ep.owned && ep.id != null ? (
+            // the thumb's play is a real one: this episode in the player (#2525)
+            <button
+              type="button"
+              className="vd-ep-thumb-ic vd-ep-thumb-play"
+              aria-label={`Play ${code} ${title} in the player`}
+              title="Play in the SoulSync player"
+              onClick={() => openInPlayer(episodeHref(show.id, Number(ep.id)))}
+            >
+              ▶
+            </button>
+          ) : (
+            <span className="vd-ep-thumb-ic">▶</span>
+          )}
           {inProgress ? (
             <span className="vd-ep-prog">
               <span className="vd-ep-prog-fill" style={{ width: `${progress}%` }} />
@@ -696,6 +714,7 @@ export function EpisodeList(props: EpisodeListProps) {
   }, [show.id, n]);
 
   const canManage = Boolean(library?.can_manage);
+  const playable = useShowPlayable(show.source === 'library' ? show.id : null);
   const isLibrary = show.source === 'library';
   const reload = () => invalidate('show', show.id);
 
@@ -784,6 +803,20 @@ export function EpisodeList(props: EpisodeListProps) {
       onSelect: () => setDialog({ kind: 'renumber' }),
     });
     menu.push({
+      key: 'markers',
+      label: 'Find intros now',
+      title:
+        'Look for this season’s intros, credits and recaps first, before the rest of the library',
+      onSelect: () =>
+        void findMarkersNow({ show_id: show.id, season: n })
+          .then((r) =>
+            toast(
+              `Looking at ${plural(r.files, 'file')} next. Skip buttons follow as each is done.`,
+            ),
+          )
+          .catch((e: Error) => toast(e.message || 'Couldn’t queue it', 'error')),
+    });
+    menu.push({
       key: 'delete',
       label: 'Delete files…',
       danger: true,
@@ -839,6 +872,17 @@ export function EpisodeList(props: EpisodeListProps) {
             </label>
           ) : null}
           <span className="vd-season-actions-count">{status}</span>
+          {playable && isLibrary && season.episodes.some((e) => e.owned) ? (
+            <button
+              type="button"
+              className="discog-download-btn discog-btn-compact vd-season-play"
+              title={`Play the first unwatched episode of ${n === 0 ? 'the specials' : `season ${n}`}`}
+              onClick={() => openInPlayer(seasonHref(show.id, n))}
+            >
+              ▶ {season.episodes.some((e) => e.owned && e.watched) ? 'Continue' : 'Play'}{' '}
+              {n === 0 ? 'specials' : 'season'}
+            </button>
+          ) : null}
           {libSeason?.size_bytes ? (
             <span className="vd-season-lib">
               {formatBytes(libSeason.size_bytes)}
@@ -981,6 +1025,7 @@ export function EpisodeList(props: EpisodeListProps) {
                   library,
                   canDownload,
                   nextUp: props.nextUp,
+                  playable,
                 }}
                 open={openKeys.has(key)}
                 onToggle={() =>

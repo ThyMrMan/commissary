@@ -566,9 +566,36 @@ def on_server_sql(entity_type: str, alias: str, server_source: Optional[str]) ->
     sql = ("(EXISTS (SELECT 1 FROM lib2_media_server_mappings m "
            f"WHERE m.entity_type='{entity_type}' AND m.entity_id={alias}.id "
            f"AND m.server_source=?) OR {alias}.server_source=?")
+    params: list = [server_source, server_source]
     if server_source == STANDALONE_SERVER:
         sql += f" OR {alias}.server_source IS NULL"
-    return sql + ")", [server_source, server_source]
+    # #2332: the secondary library folder (holiday music) is SoulSync's own
+    # library too. a server account that can't see it (navidrome with the
+    # library hidden off season) would otherwise make every album in it look
+    # missing, and the wishlist would download it all again into the main folder
+    # the same for every other library folder a rule files albums in
+    prefixes = _secondary_prefixes()
+    if prefixes and entity_type in ("album", "track"):
+        track_match = (f"f2.track_id = {alias}.id" if entity_type == "track" else
+                       f"f2.track_id IN (SELECT t2.id FROM lib2_tracks t2 WHERE t2.album_id = {alias}.id)")
+        in_folder = " OR ".join("substr(f2.path, 1, ?) = ?" for _ in prefixes)
+        sql += (f" OR EXISTS (SELECT 1 FROM lib2_track_files f2 WHERE {track_match}"
+                " AND COALESCE(f2.file_state, 'active') = 'active'"
+                f" AND ({in_folder}))")
+        for prefix in prefixes:
+            params += [len(prefix), prefix]
+    return sql + ")", params
+
+
+def _secondary_prefixes() -> list:
+    """every library folder a rule files albums in, as path prefixes. empty
+    when none is on"""
+    try:
+        from core.library_rules import secondary_roots
+        from core.library2.library_roots import normalize_prefix
+        return [p for p in (normalize_prefix(root) for root in secondary_roots()) if p]
+    except Exception:  # noqa: BLE001 - no rules, no extra folder
+        return []
 
 
 __all__ = ["ANY_OWNER", "in_library_sql", "library_index_artist_ids_sql", "owned_in_library_sql", "intent_profile_id", "library_artist_sql", "library_member_sql", "monitored_sql", "on_server_sql", "owned_sql",

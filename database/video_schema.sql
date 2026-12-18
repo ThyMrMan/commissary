@@ -437,6 +437,42 @@ CREATE INDEX IF NOT EXISTS idx_media_files_size    ON media_files(size_bytes);
 -- scan rewrites media_files, so this is where a probe outlives it: the scan
 -- fills the languages in from here when the server didn't send them (plex
 -- sends no stream data in a library listing).
+-- how loud each video file's main audio track is (v80), measured with ffmpeg
+-- ebur128 in the background (the Loudness maintenance job), so the player can
+-- level a very quiet or very loud video. keyed like video_file_probes, by file
+-- name + size, so a server scan that rewrites media_files keeps it. nothing is
+-- ever written into the video file.
+CREATE TABLE IF NOT EXISTS video_file_loudness (
+    file_name        TEXT NOT NULL,
+    size_bytes       INTEGER NOT NULL,
+    audio_stream     INTEGER NOT NULL DEFAULT 0,   -- which audio track was measured (0 = the first)
+    integrated_lufs  REAL,
+    true_peak_db     REAL,
+    lra              REAL,                         -- loudness range, LU
+    measured_at      TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    attempts         INTEGER NOT NULL DEFAULT 0,   -- failures so far (3 and it's left alone)
+    error            TEXT,
+    PRIMARY KEY (file_name, size_bytes)
+);
+CREATE INDEX IF NOT EXISTS idx_video_file_loudness_size ON video_file_loudness(size_bytes);
+
+-- video preview thumbnails (v84, core/video/preview_thumbs.py): the pictures
+-- above the seek bar, made in the background. keyed like the loudness, by
+-- file name + size, so a server scan that rewrites media_files keeps them.
+-- location: 'beside' (a .trickplay folder next to the video) or 'data' (the
+-- fallback folder); status: done | failed | skipped (no room, said in error)
+CREATE TABLE IF NOT EXISTS video_preview_thumbs (
+    file_name   TEXT NOT NULL,
+    size_bytes  INTEGER NOT NULL,
+    status      TEXT NOT NULL,
+    location    TEXT,
+    bytes       INTEGER NOT NULL DEFAULT 0,
+    attempts    INTEGER NOT NULL DEFAULT 0,
+    error       TEXT,
+    updated_at  REAL NOT NULL,
+    PRIMARY KEY (file_name, size_bytes)
+);
+
 CREATE TABLE IF NOT EXISTS video_file_probes (
     file_name          TEXT NOT NULL,
     size_bytes         INTEGER NOT NULL,
@@ -634,6 +670,77 @@ CREATE TABLE IF NOT EXISTS video_title_copies (
     created_at  TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (kind, tmdb_id, library_id)
 );
+
+-- Which video library each file sits in (#2501), by folder: a movie Plex
+-- keeps as one title with its 1080p file in Movies and its 4K file in Movies 4K
+-- is in both libraries, and each file answers to its own library's rules.
+-- Rewritten whole by core.video.libraries.attribute_files after every scan
+-- and folder change. Keyed by the file row's id AND path: a scan rewrites
+-- media_files and keeps a file's id while its path stays, so a row whose
+-- path no longer matches is simply not read. No foreign key on purpose (a
+-- rewrite deletes and re-inserts the file rows). library_id NULL: the file
+-- is in no library's folder.
+CREATE TABLE IF NOT EXISTS video_file_libraries (
+    media_file_id  INTEGER PRIMARY KEY,
+    relative_path  TEXT    NOT NULL,
+    movie_id       INTEGER,
+    episode_id     INTEGER,
+    library_id     INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_video_file_libraries_movie ON video_file_libraries(movie_id, library_id);
+
+-- Every library a title has files in (#2501), from video_file_libraries: the
+-- library filters and their counts read this, so a title with a 1080p and a
+-- 4K version shows under both libraries and once in the whole collection.
+-- movies.video_library_id / shows.video_library_id stay the title's main
+-- library (its largest file's), for everything that needs one answer.
+CREATE TABLE IF NOT EXISTS video_title_memberships (
+    kind        TEXT    NOT NULL,              -- 'movie' | 'show'
+    title_id    INTEGER NOT NULL,              -- movies.id | shows.id
+    library_id  INTEGER NOT NULL,
+    files       INTEGER NOT NULL DEFAULT 0,    -- how many of its files sit there
+    PRIMARY KEY (kind, title_id, library_id)
+);
+CREATE INDEX IF NOT EXISTS idx_video_title_memberships_lib ON video_title_memberships(kind, library_id, title_id);
+
+-- Leaving Soon (#2503, Maintainerr parity): rules pick owned titles into a
+-- dated list, a grace period runs, then the rule's action happens (the
+-- recycle bin, unmonitor, or off the wishlist). Off until switched on; a
+-- rule starts switched off. core/video/leaving_soon.py.
+CREATE TABLE IF NOT EXISTS video_leaving_rules (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT    NOT NULL,
+    kind        TEXT    NOT NULL CHECK (kind IN ('movie', 'show')),
+    definition  TEXT    NOT NULL DEFAULT '{}',     -- {match, rules: [{field, op, value}]}
+    grace_days  INTEGER NOT NULL DEFAULT 14,
+    action      TEXT    NOT NULL DEFAULT 'recycle', -- recycle | unmonitor | unwish
+    enabled     INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at  TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- every title a rule put on the list, and what became of it. The clock is
+-- wall-clock epoch seconds (scheduled_at, leaves_at), so a restart never
+-- resets a grace period. One pending row per title at a time.
+CREATE TABLE IF NOT EXISTS video_leaving_soon (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    rule_id      INTEGER,
+    kind         TEXT    NOT NULL,              -- movie | show
+    item_id      INTEGER NOT NULL,              -- movies.id | shows.id
+    tmdb_id      INTEGER,
+    title        TEXT    NOT NULL DEFAULT '',
+    year         INTEGER,
+    scheduled_at REAL    NOT NULL,
+    leaves_at    REAL    NOT NULL,
+    action       TEXT    NOT NULL,
+    status       TEXT    NOT NULL DEFAULT 'pending', -- pending | rescued | done | failed | undone
+    reason       TEXT,                          -- why it was rescued, or what went wrong
+    result       TEXT,                          -- json: what the action did (recycle bin entries for undo)
+    done_at      REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_video_leaving_pending ON video_leaving_soon(kind, item_id)
+    WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_video_leaving_status ON video_leaving_soon(status, leaves_at);
 
 -- WISHLIST (curated 'get this') — atomic units are MOVIES and EPISODES. Adding a
 -- whole show or a season just expands into episode rows. Upcoming (un-aired)
@@ -873,6 +980,8 @@ CREATE TABLE IF NOT EXISTS collection_definitions (
     window_start     TEXT,                            -- seasonal window 'MM-DD' (with window_end):
     window_end       TEXT,                            --   in-window syncs; out-of-window removes ours
     collection_mode  TEXT,                            -- Plex library behavior: default|hide|hideItems|showItems (NULL = leave alone)
+    show_on_home     INTEGER,                         -- its own row on the player home (NULL = the default, core/player/collections.placement)
+    show_in_guide    INTEGER,                         -- a live channel in the tv guide (NULL = the default)
     created_at       TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at       TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -901,6 +1010,21 @@ CREATE TABLE IF NOT EXISTS collection_sync (
     members_sig    TEXT,                             -- signature of resolved members + settings
     member_count   INTEGER NOT NULL DEFAULT 0,
     synced_at      TEXT
+);
+
+-- what each collection holds in the library, resolved ahead of time for the
+-- player. home used to resolve 400 collections on the request (list ones fetch
+-- a remote chart) inside a 12s budget, so only the first few ever made it.
+-- the nightly sync and a background refresh write here, the player only reads.
+CREATE TABLE IF NOT EXISTS collection_members (
+    definition_id  INTEGER PRIMARY KEY REFERENCES collection_definitions(id) ON DELETE CASCADE,
+    media_type     TEXT NOT NULL DEFAULT 'movie',
+    member_ids     TEXT NOT NULL DEFAULT '[]',       -- library ids (movies.id / shows.id), resolve order
+    missing        INTEGER NOT NULL DEFAULT 0,       -- list members not in the library
+    def_updated_at TEXT,                             -- the definition's updated_at this was resolved from
+    library_sig    TEXT,                             -- the library's shape when resolved (smart ones redo on change)
+    error          TEXT,                             -- last resolve error (the members kept are the last good ones)
+    resolved_at    TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 -- ── Library Maintenance: jobs & findings (mirrors the music repair standard) ──
@@ -977,11 +1101,33 @@ CREATE TABLE IF NOT EXISTS video_requests (
     resolved_at    TIMESTAMP,
     created_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     available_at   TEXT,                           -- when the approved title reached the library
-    quality_profile_id INTEGER                     -- asked-for quality profile (NULL = default)
+    quality_profile_id INTEGER,                    -- asked-for quality profile (NULL = default)
+    acquisition    TEXT,                           -- auto | manual (#2199)
+    source         TEXT DEFAULT 'soulsync',        -- soulsync | seerr (#2416)
+    requested_seasons TEXT,                        -- JSON list of specific seasons asked for, NULL = monitor policy (#2416)
+    target_library_id INTEGER,                     -- target video library id when known (#2416)
+    target_library_name TEXT,                      -- target library name snapshot (#2416)
+    approved_by_name TEXT,                         -- display name of approver/decliner (#2416)
+    modified_by    INTEGER,                        -- profile_id of last modifier (#2416)
+    modified_by_name TEXT,                         -- display name of last modifier (#2416)
+    modified_at    TIMESTAMP                       -- when the request was last modified (#2416)
 );
 CREATE INDEX IF NOT EXISTS idx_vreq_profile ON video_requests(profile_id);
 CREATE INDEX IF NOT EXISTS idx_vreq_status  ON video_requests(status);
 CREATE INDEX IF NOT EXISTS idx_vreq_title   ON video_requests(kind, tmdb_id);
+
+-- significant lifecycle events per request for expandable request history (#2416)
+CREATE TABLE IF NOT EXISTS video_request_events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_id  INTEGER NOT NULL,
+    event_type  TEXT NOT NULL,                     -- submitted | approved | declined | modified | download_started | available | searched | found (#2467)
+    actor_id    INTEGER,
+    actor_name  TEXT,
+    source      TEXT,                              -- soulsync | seerr | system
+    details     TEXT,
+    created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_vreq_events_req ON video_request_events(request_id);
 
 -- a seerr request soulsync handled (#2324): seerr's webhook sends each request
 -- once per event, and soulsync answers each seerr request id once. what it
@@ -1003,6 +1149,8 @@ CREATE TABLE IF NOT EXISTS seerr_request_links (
     seerr_status        INTEGER,                   -- seerr's request status: 1 pending, 2 approved, 3 declined
     pushed_decision     TEXT,                      -- approved | declined, said to seerr
     pushed_media        TEXT,                      -- partial | available, said to seerr
+    told_available_at   TIMESTAMP,                 -- first time seerr was told available (#2516)
+    checked_at          TIMESTAMP,                 -- last time its availability was read back (#2516)
     created_at          TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at          TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
@@ -1153,6 +1301,55 @@ CREATE TABLE IF NOT EXISTS subtitle_overrides (
     PRIMARY KEY (kind, item_id)
 );
 
+-- ── ai subtitles (v81) ──
+-- whisper transcription jobs, off the subtitle worker's cycle: one row per
+-- video x language, highest priority first (someone waiting in the player
+-- beats a library backfill). a running row left by a restart goes back to
+-- queued and resumes from its checkpoint.
+CREATE TABLE IF NOT EXISTS subtitle_ai_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    video_kind TEXT NOT NULL,          -- 'movie' | 'episode'
+    video_id INTEGER NOT NULL,
+    language TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'auto',  -- auto | on_demand | library
+    priority INTEGER NOT NULL DEFAULT 20,
+    state TEXT NOT NULL DEFAULT 'queued', -- queued | running | paused | done | failed | cancelled | no_match | discarded
+    progress REAL NOT NULL DEFAULT 0,
+    stage TEXT,
+    eta_seconds INTEGER,
+    error TEXT,
+    model TEXT,
+    device TEXT,
+    spoken_language TEXT,
+    task TEXT,                         -- transcribe | translate
+    confidence REAL,
+    verdict TEXT,                      -- ok | low | discard
+    output_path TEXT,
+    duration_seconds REAL,
+    created_by INTEGER,                -- the profile that asked (NULL = the system)
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    started_at TEXT,
+    finished_at TEXT,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_subtitle_ai_jobs_state ON subtitle_ai_jobs(state, priority, id);
+CREATE INDEX IF NOT EXISTS idx_subtitle_ai_jobs_video ON subtitle_ai_jobs(video_kind, video_id);
+CREATE INDEX IF NOT EXISTS idx_subtitle_ai_jobs_output ON subtitle_ai_jobs(output_path);
+
+-- the subtitle delay a profile set for one subtitle of one file (v81). the
+-- web player and the app both read and write it. sub_key is the sidecar's
+-- file name or "s<n>" for a track inside the file; sub_sig is its size and
+-- mtime when saved, so a replaced subtitle starts back at 0.
+CREATE TABLE IF NOT EXISTS subtitle_delays (
+    profile_id INTEGER NOT NULL,
+    video_path TEXT NOT NULL,
+    sub_key TEXT NOT NULL,
+    sub_sig TEXT NOT NULL DEFAULT '',
+    delay_ms INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (profile_id, video_path, sub_key)
+);
+
 -- ── scene numbering (TMDB vs TVDB) ──
 -- the wishlist numbers episodes the TMDB way, the scene names releases the
 -- TVDB way, and for ~40% of wanted episodes they disagree (60 Minutes S59E25
@@ -1284,6 +1481,18 @@ CREATE TABLE IF NOT EXISTS video_title_freshness (
     PRIMARY KEY (kind, item_id, source)
 );
 
+-- the names a title is known by, for the library's display title (#2367):
+-- the original-language one and each country's. filled from tmdb in the
+-- background; the server's own title stays in movies/shows.title
+CREATE TABLE IF NOT EXISTS video_title_names (
+    kind        TEXT NOT NULL,            -- movie | show
+    tmdb_id     INTEGER NOT NULL,
+    original    TEXT,
+    regional    TEXT,                     -- JSON {"FR": ["Dragons", ...]}
+    fetched_at  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (kind, tmdb_id)
+);
+
 -- ── Shelf Life ──
 -- the Shelf Life maintenance job's result per title: a 0-100 score (NULL when
 -- a gate protects the title), the gate, each signal's value and the reasons in
@@ -1358,3 +1567,103 @@ CREATE TABLE IF NOT EXISTS home_videos (
 CREATE INDEX IF NOT EXISTS idx_home_videos_root_sort ON home_videos(root, sort_at);
 CREATE INDEX IF NOT EXISTS idx_home_videos_album ON home_videos(album_key, sort_at);
 CREATE INDEX IF NOT EXISTS idx_home_videos_work ON home_videos(work_state) WHERE work_state > 0;
+
+-- skip markers (v79): intro / credits / recap / preview / commercial spans of
+-- a file. one row per (file, kind, source), except commercials: a file has as
+-- many breaks as it has (an .edl from comskip or a dvr lists each), so those
+-- are many rows. core/video/markers/store.py keeps the one-per-source rule for
+-- the rest. the player shows the best source per kind: user > sidecar (.edl) >
+-- detected > server (plex / jellyfin) > chapter names (read live, never stored)
+CREATE TABLE IF NOT EXISTS video_segments (
+    id             INTEGER PRIMARY KEY,
+    media_file_id  INTEGER NOT NULL REFERENCES media_files(id) ON DELETE CASCADE,
+    kind           TEXT    NOT NULL,          -- intro | credits | recap | preview | commercial
+    start_s        REAL    NOT NULL,
+    end_s          REAL    NOT NULL,
+    source         TEXT    NOT NULL,          -- user | sidecar | detected | plex | jellyfin
+    confidence     REAL,                      -- 0..1, detected only
+    extra          TEXT,                      -- json: post_credits [start, end], how it was found
+    edited_by      INTEGER,                   -- the profile that set a user marker
+    created_at     TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_video_segments_file ON video_segments(media_file_id);
+
+-- a marker an admin removed: every automatic source of that kind stays
+-- hidden for the file, so a rescan or a re-detect can't bring it back
+CREATE TABLE IF NOT EXISTS video_segment_suppressions (
+    media_file_id  INTEGER NOT NULL REFERENCES media_files(id) ON DELETE CASCADE,
+    kind           TEXT    NOT NULL,
+    created_at     TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (media_file_id, kind)
+);
+
+-- audio fingerprints (chromaprint, or soulsync's own when fpcalc is missing)
+-- of a file's head, tail and (recaps, opt in) whole body, plus a 75 Hz
+-- loudness envelope for edges finer than a fingerprint step. kept so a new
+-- episode compares against its season without decoding the others again
+CREATE TABLE IF NOT EXISTS video_audio_fingerprints (
+    media_file_id    INTEGER NOT NULL REFERENCES media_files(id) ON DELETE CASCADE,
+    region           TEXT    NOT NULL,        -- head | tail | body
+    algo             TEXT    NOT NULL,        -- chromaprint | soulsync
+    offset_s         REAL    NOT NULL,        -- where the region starts in the file
+    step_s           REAL    NOT NULL,        -- seconds per fingerprint item
+    fp               BLOB    NOT NULL,        -- little-endian uint32s
+    envelope         BLOB,                    -- uint8 loudness, 75 per second
+    analyzer_version INTEGER NOT NULL,
+    created_at       TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (media_file_id, region)
+);
+
+-- one row per (file, task): what the marker job did, so it resumes where it
+-- was and never retries a broken file forever
+CREATE TABLE IF NOT EXISTS video_analysis_state (
+    media_file_id    INTEGER NOT NULL REFERENCES media_files(id) ON DELETE CASCADE,
+    task             TEXT    NOT NULL,        -- markers | server | sidecar
+    status           TEXT    NOT NULL DEFAULT 'pending',  -- pending | running | done | failed
+    attempts         INTEGER NOT NULL DEFAULT 0,
+    priority         INTEGER NOT NULL DEFAULT 0,          -- "find now" and first plays jump the queue
+    last_error       TEXT,
+    result           TEXT,                    -- json the matcher reads (visual credits, duration)
+    file_sig         TEXT,                    -- size:mtime the result was made from
+    analyzer_version INTEGER,
+    heartbeat        REAL,
+    analyzed_at      TEXT,
+    PRIMARY KEY (media_file_id, task)
+);
+CREATE INDEX IF NOT EXISTS idx_video_analysis_queue ON video_analysis_state(task, status, priority);
+
+-- an .edl soulsync wrote: only these are ever rewritten. a user's own is
+-- read, never touched
+CREATE TABLE IF NOT EXISTS video_marker_sidecars (
+    media_file_id  INTEGER PRIMARY KEY REFERENCES media_files(id) ON DELETE CASCADE,
+    path           TEXT    NOT NULL,
+    size_bytes     INTEGER,
+    mtime          REAL,
+    written_at     TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- stream folders (v90, #2565): every .strm and every symlink to a video file
+-- under the folders set as stream folders, matched to a library movie or
+-- episode. read only: soulsync never writes those folders. state is ok,
+-- empty (a .strm with nothing in it), unsupported (a link scheme the player
+-- can't play), unreachable (a link to nothing) or unmatched (no library title)
+CREATE TABLE IF NOT EXISTS video_stream_links (
+    id             INTEGER PRIMARY KEY,
+    path           TEXT NOT NULL UNIQUE,
+    link_type      TEXT NOT NULL,             -- strm | link
+    kind           TEXT NOT NULL,             -- movie | episode
+    tmdb_id        INTEGER,                   -- the movie's, or the episode's show's
+    title          TEXT,
+    year           INTEGER,
+    season_number  INTEGER,
+    episode_number INTEGER,
+    movie_id       INTEGER,
+    episode_id     INTEGER,
+    target         TEXT,                      -- the url in the .strm, or where the link goes
+    state          TEXT NOT NULL,
+    error          TEXT,
+    checked_at     REAL
+);
+CREATE INDEX IF NOT EXISTS idx_video_stream_links_movie   ON video_stream_links(movie_id);
+CREATE INDEX IF NOT EXISTS idx_video_stream_links_episode ON video_stream_links(episode_id);
+CREATE INDEX IF NOT EXISTS idx_video_stream_links_tmdb    ON video_stream_links(kind, tmdb_id);

@@ -140,6 +140,15 @@ class ConfigManager:
         'security.oidc_client_secret',
         # the seerr in front of soulsync (#2324)
         'seerr_compat.seerr_api_key',
+        # readmeabook's api token (#2592)
+        'readmeabook.api_token',
+        # give back (#2335): the person's musicbrainz tokens, the pkce
+        # verifier of a link in progress, a self-registered app's secret
+        'giveback.musicbrainz_auth',
+        'giveback.musicbrainz_pending',
+        'giveback.musicbrainz_client_secret',
+        # AI lyrics translation (OpenAI-compatible / Ollama)
+        'lyrics_ai.api_key',
     })
 
     def _get_fernet(self) -> Fernet:
@@ -644,6 +653,11 @@ class ConfigManager:
                 "hybrid_primary": "soulseek",  # Legacy: primary source for hybrid mode
                 "hybrid_secondary": "youtube",  # Legacy: fallback source for hybrid mode
                 "hybrid_order": [],  # Ordered list of sources for hybrid mode (overrides primary/secondary)
+                "album_hybrid_order": [],  # Whole albums: the same sources rearranged; empty = hybrid_order
+                # Download cooldowns (#2414): {source: minutes}. A source listed
+                # here starts at most one track every N minutes; a track only it
+                # has waits for it. Empty = no cooldowns (the default).
+                "cooldown_minutes": {},
                 "stream_source": "youtube",  # Options: "youtube" (instant, default), "active" (use download source; falls back to youtube if soulseek), "deezer_preview" (30s deezer clip, youtube when there is none)
                 # Album-bundle (torrent / usenet single-source) poll tuning.
                 # Downloader is polled every N seconds until the release
@@ -774,6 +788,22 @@ class ConfigManager:
                 "seerr_url": "",
                 "seerr_api_key": "",
             },
+            # audiobook requests made in readmeabook, picked up and filled by
+            # soulsync (#2592). off by default. someone who isn't matched to a
+            # profile is held until the admin maps them (#2602); "profile"
+            # files them as profile_id instead. searching ones are left to
+            # readmeabook unless take_searching, and then only once they've
+            # sat searching_stale_days (#2605)
+            "readmeabook": {
+                "enabled": False,
+                "url": "",
+                "api_token": "",
+                "interval_seconds": 60,
+                "profile_id": 0,
+                "unmatched": "hold",
+                "take_searching": False,
+                "searching_stale_days": 7,
+            },
             # ai clients over /mcp, with an api key. off by default
             "mcp": {
                 "enabled": False,
@@ -784,6 +814,9 @@ class ConfigManager:
                 "root_folder": "",
                 "quality_profile": "Any",
                 "cleanup_after_import": True,
+                # delete lidarr's own copy when it cleans up: only for a root
+                # folder that is just a download area (#2441). off by default
+                "cleanup_delete_files": False,
                 # The download dialogs' "Whole album via Lidarr" toggle starts
                 # on; automatic (wishlist) downloads use this value too. Off,
                 # Lidarr is skipped and the next hybrid source is used.
@@ -848,12 +881,14 @@ class ConfigManager:
             # torrent download plugin. ``type`` picks which adapter to
             # instantiate (qbittorrent | transmission | deluge).
             "torrent_client": {
+                "name": "",
                 "type": "qbittorrent",
                 "url": "",
                 "username": "",
                 "password": "",
                 "category": "soulsync",
                 "save_path": "",
+                "completed_path": "",
                 # #2265: Optional additional named torrent client profiles and
                 # per-library assignments (e.g. audiobooks / 4K Movies -> Deluge).
                 # Any library without an assignment uses the global client above.
@@ -882,12 +917,14 @@ class ConfigManager:
             # picks the adapter (sabnzbd | nzbget). SABnzbd uses an
             # API key; NZBGet uses username + password.
             "usenet_client": {
+                "name": "",
                 "type": "sabnzbd",
                 "url": "",
                 "api_key": "",
                 "username": "",
                 "password": "",
                 "category": "soulsync",
+                "completed_path": "",
                 "acquisition_monitor_interval_seconds": 15,
                 # Remove Completed: what happens to a music usenet job once it
                 # has imported -- "off" (default, leave it in the client),
@@ -913,6 +950,18 @@ class ConfigManager:
                 "api_key": "",
                 "user_key": "",
                 "enabled": False  # Disabled by default - requires API key and fpcalc
+            },
+            # #2335: give back to acoustid and musicbrainz. every part is off
+            # until the person turns it on (Settings, Connections, Give back)
+            "giveback": {
+                "acoustid": False,
+                "isrc": False,
+                "releases": False,
+                "musicbrainz_client_id": "",
+                "musicbrainz_client_secret": "",
+                "musicbrainz_auth": {},
+                "musicbrainz_pending": {},
+                "musicbrainz_user": "",
             },
             "lastfm": {
                 "api_key": "",
@@ -975,11 +1024,55 @@ class ConfigManager:
                 # the player saves an LRClib hit beside a library song as a
                 # .lrc / .txt (core.lyrics_local), never over an existing one
                 "lrclib_cache_player": True,
+                # Multi-source lyrics resolver priority, per-source toggles,
+                # and word-by-word preference (core.lyrics_providers)
+                "lyrics_sources": {
+                    "order": [
+                        "lrclib",
+                        "paxsenix",
+                        "lyricsplus",
+                        "betterlyrics",
+                        "lrcred",
+                        "netease",
+                        "musixmatch",
+                    ],
+                    "enabled": {
+                        "lrclib": True,
+                        "paxsenix": False,
+                        "lyricsplus": False,
+                        "betterlyrics": False,
+                        "lrcred": False,
+                        "netease": False,
+                        "musixmatch": False,
+                    },
+                    "prefer_word_synced": True,
+                },
+                # Opt-in local Whisper fallback when LRClib has no lyrics (#2427)
+                "whisper_lyrics_enabled": False,
+                "whisper_lyrics_model": "",
+                "whisper_lyrics_language": "",
+                # skip quiet parts with a speech detector first: off, it
+                # misses singing over music (#2448)
+                "whisper_lyrics_vad": False,
+                # split the vocals out first (Sample Studio's htdemucs): far
+                # more words over a band, about the song's length on a cpu (#2448)
+                "whisper_lyrics_separate": False,
                 "post_process_order": ["musicbrainz", "deezer", "audiodb", "tidal", "qobuz", "lastfm", "genius"],
-                # Ordered preferred cover-art sources (empty = use the
-                # download's own art, i.e. today's behavior). Resolved + walked
-                # with fallback by core/metadata/art_sources.py.
-                "album_art_order": [],
+                # Ordered preferred cover-art sources (fresh-install default uses
+                # free high-res sources: Apple/iTunes, Deezer, CAA, TheAudioDB).
+                # Resolved + walked with fallback by core/metadata/art_sources.py.
+                "album_art_order": ["itunes", "deezer", "caa", "audiodb"],
+                # Maximum pixel dimension for embedded cover art (folder cover.jpg
+                # keeps full resolution). 0 disables downscaling.
+                "embed_art_max_size": 1400,
+                # Preferred script/language for artist, album, and track names:
+                # "original", "english", or "romanised".
+                "preferred_script": "original",
+                # Composer-first sort tags for classical releases.
+                "classical_composer_first_sort": True,
+                # Retention for music tag undo history (batches and cover blobs).
+                "tag_history_max_batches": 20,
+                "tag_history_max_age_days": 30,
                 # Minimum cover-art resolution (shortest side, px). A preferred
                 # source whose art is smaller is skipped so the next source is
                 # tried — stops a low-res Cover Art Archive upload from winning.
@@ -998,6 +1091,13 @@ class ConfigManager:
                     # tagging the way they always have
                     "write_multi_artist": True,
                 },
+            },
+            "lyrics_ai": {
+                "enabled": False,
+                "base_url": "http://localhost:11434/v1",
+                "api_key": "",
+                "model": "llama3.2",
+                "target_language": "en",
             },
             "musicbrainz": {
                 "base_url": "https://musicbrainz.org/ws/2",
@@ -1065,6 +1165,16 @@ class ConfigManager:
                 "enabled": True,
                 "poll_interval": 30
             },
+            # #2332 holiday music: when christmas songs may play in mixes,
+            # radio and generated playlists. mode is "season" (only between
+            # season_start and season_end, MM-DD), "always" or "never".
+            # write_tag adds a "Holiday" genre to the files (core/holiday_music.py)
+            "holiday_music": {
+                "mode": "season",
+                "season_start": "11-15",
+                "season_end": "01-06",
+                "write_tag": False,
+            },
             "library": {
                 "music_paths": [],
                 # live folder watching (core/library/folder_watch.py): a change
@@ -1079,6 +1189,21 @@ class ConfigManager:
                 "watch_root_modes": {},
                 "watch_max_live_folders": 100000,
                 "music_videos_path": "",
+                # #2332 secondary library (core/library_rules.py): albums a
+                # rule matches are filed in this folder instead of the main
+                # one, so a media server can show it as its own library.
+                # off by default. genres and album_titles are words split on
+                # | or commas; match_holiday uses core/holiday_music.py
+                "secondary_enabled": False,
+                "secondary_path": "",
+                "secondary_name": "Holiday",
+                "secondary_match_holiday": True,
+                "secondary_genres": "",
+                "secondary_album_titles": "",
+                # more libraries like the secondary one, asked after it in
+                # this order, the first match wins: [{id, enabled, name, path,
+                # genres, keywords, unmatched, match_holiday}]
+                "extra_libraries": [],
                 "podcasts_path": default_podcast_path,
                 "audiobooks_path": default_audiobook_path,
                 # extra folders an existing audiobook collection lives in (a
@@ -1239,6 +1364,14 @@ class ConfigManager:
                 # music release by anything watching the music category.
                 "torrent_category": "audiobooks",
                 "usenet_category": "audiobooks",
+                # Audiobook seeding & post-import retention policies (#2415).
+                # Default 0 / off so private trackers (e.g. MAM) seed indefinitely
+                # unless the admin explicitly sets goals.
+                "seed_ratio_goal": 0,
+                "seed_time_goal_hours": 0,
+                "seed_remove_data": True,
+                "seed_mode": "soulsync",
+                "usenet_remove_completed": "off",
                 # How much of the runtime Audible publishes has to be on disk before a
                 # book is filed. A client says "complete" when the files it was ASKED
                 # for finished, which is not the same as the book being whole.
@@ -1440,6 +1573,13 @@ class ConfigManager:
         if getattr(self, '_batch_depth', 0) > 0:
             self._batch_dirty = True
             return
+
+        # the read-only library folders take effect the moment they're saved
+        try:
+            from core.library.read_only import reload_if_installed
+            reload_if_installed(self)
+        except Exception as e:  # noqa: BLE001 - the last folders stay guarded
+            logger.debug("read-only folders not reloaded: %s", e)
 
         # A session that could not READ the stored row must never WRITE
         # over it — the row probably still holds the user's real config.

@@ -6,6 +6,12 @@ import type { RailCard } from './-lib/rails';
 import type { CatalogMovie, CatalogShow, ExtraTitle } from './-player.types';
 
 import { autoChannels, numberChannels } from './-lib/channels';
+import {
+  HOME_COLLECTIONS,
+  HOME_ROW_MIN,
+  homeCollectionRows,
+  studioCollectionCards,
+} from './-lib/collections';
 import { deviceId } from './-lib/device';
 import { guideScheduleOptions, sharedCommercials } from './-lib/guide-schedule';
 import { parseGenreRow, type HomeLayout } from './-lib/home-layout';
@@ -32,6 +38,7 @@ import {
   recentAlbumCards,
   recentBookCards,
   recentEpisodeCards,
+  withWatched,
   recentMovieCards,
   recentYoutubeCards,
   showCard,
@@ -39,7 +46,7 @@ import {
 import { hashSeed, programsInWindow, seededShuffle } from './-lib/schedule';
 import { genresOf } from './-lib/video';
 import {
-  albumsQuery,
+  recentAlbumsQuery,
   booksQuery,
   guideCatalogQuery,
   guidePremieresQuery,
@@ -65,7 +72,10 @@ import { DiscoverCard } from './-ui/music/discover-card';
 import { notifyError } from './-ui/notice';
 import { StyledRow } from './-ui/page-rows';
 import { playItems } from './-ui/playback/use-player';
+import { ReviewedRow } from './-ui/ratings/home-row';
 import { useSections } from './-ui/sections';
+import { SentToYouRow } from './-ui/social/sent-row';
+import { useYoutubeCardActions } from './-ui/youtube-watched';
 
 export const Route = createFileRoute('/player/')({
   validateSearch: (search: Record<string, unknown>): { customize?: boolean } =>
@@ -172,7 +182,7 @@ function PlayerHome() {
     retry: false,
   });
   const albums = useQuery({
-    ...albumsQuery({ sort: 'added', limit: 20 }),
+    ...recentAlbumsQuery(50),
     enabled: sections.music && secondaryReady,
   });
   const books = useQuery({ ...booksQuery(), enabled: sections.audiobooks && secondaryReady });
@@ -208,6 +218,8 @@ function PlayerHome() {
     onSettled: refresh,
     onError: notifyError("Couldn't mark it finished"),
   });
+  // home's youtube row: watched or not from the card's menu, like the youtube page
+  const youtubeActions = useYoutubeCardActions();
   const continueActions = (card: RailCard): CardAction[] =>
     card.source
       ? [
@@ -234,32 +246,17 @@ function PlayerHome() {
     ...homeMemoriesQuery(today),
     enabled: sections.video && isOn(MEMORIES_ROW) && libraries.some((lib) => lib.kind === 'home'),
   });
-  const collectionCards = useMemo<RailCard[]>(() => {
-    const movieSet = new Set((movies ?? []).map((m) => m.id));
-    const showSet = new Set((shows ?? []).map((x) => x.id));
-    const out: RailCard[] = [];
-    for (const c of collections.data ?? []) {
-      const visible = c.members.filter((id) =>
-        c.media_type === 'movie' ? movieSet.has(id) : showSet.has(id),
-      );
-      if (!visible.length) continue;
-      const fallbackPoster = `/api/video/poster/${c.media_type === 'movie' ? 'movie' : 'show'}/${visible[0]}?w=342`;
-      const rawPoster =
-        c.poster && c.poster.startsWith('/api/video/collections/')
-          ? `/api/player/collections/${c.poster.slice('/api/video/collections/'.length)}`
-          : c.poster;
-      out.push({
-        key: `studio-col:${c.id}`,
-        title: c.name,
-        subtitle: `${visible.length} ${visible.length === 1 ? 'title' : 'titles'}`,
-        art: remoteImage(rawPoster ?? c.member_posters?.[0] ?? fallbackPoster),
-        href: `/player/collections/${c.id}`,
-        shape: 'poster',
-        badge: c.pinned ? 'Pinned' : undefined,
-      });
-    }
-    return out;
-  }, [collections.data, movies, shows]);
+  // the server orders them (pinned, then franchises, charts, studios in turn);
+  // home shows the first few, the collections page has every one
+  const collectionCards = useMemo<RailCard[]>(
+    () => studioCollectionCards(collections.data ?? [], movies, shows).slice(0, HOME_COLLECTIONS),
+    [collections.data, movies, shows],
+  );
+  // the collections an admin put on home, each its own row (layout id "collection:<id>")
+  const homeCols = useMemo(
+    () => homeCollectionRows(collections.data ?? [], movies, shows),
+    [collections.data, movies, shows],
+  );
   const discoverCards = useMemo(
     () => (discoverPlaylists.data ?? []).flatMap((sec) => sec.playlists),
     [discoverPlaylists.data],
@@ -350,7 +347,7 @@ function PlayerHome() {
         .slice(0, 60)
         .map(movieCard),
       copies,
-    ).slice(0, 18);
+    ).slice(0, 50);
     return { title: theme.title, cards };
   }, [movies, copies]);
   const watching = useMemo(
@@ -365,17 +362,17 @@ function PlayerHome() {
       out[id] = [{ title, cards, more: more ? { to: more } : undefined }];
     };
     // each title once, the card on the main library's copy (cut after, so a row stays full)
-    const once = (cards: RailCard[], n = 20) => oneCardPerTitle(cards, copies).slice(0, n);
+    const once = (cards: RailCard[], n = 50) => oneCardPerTitle(cards, copies).slice(0, n);
     out.continue = watching.map((r) => ({ title: r.label, cards: r.cards }));
     one('live-guide', 'On Live TV right now', liveGuideCards, '/player/guide');
     one('premieres', 'Premieres tonight', premiereCards, '/player/guide');
     one(
       'new-episodes',
-      'New episodes',
+      'Recently added episodes',
       cat && shows ? recentEpisodeCards(cat.recent_episodes) : [],
       '/player/tv',
     );
-    one('collections', 'Collections', collectionCards, '/player/movies?tab=collections');
+    one('collections', 'Collections', collectionCards, '/player/collections');
     one('seasonal', seasonalInfo.title, seasonalInfo.cards);
     one('top-movies', 'Top 10 movies today', topMovies);
     one(
@@ -404,7 +401,12 @@ function PlayerHome() {
       recentAlbumCards(albums.data?.albums ?? []),
       '/player/music',
     );
-    one('youtube', 'New on YouTube', cat ? recentYoutubeCards(cat.youtube) : [], '/player/youtube');
+    one(
+      'youtube',
+      'Recently added YouTube',
+      cat ? recentYoutubeCards(cat.youtube) : [],
+      '/player/youtube',
+    );
     const topGenre = movies ? genresOf(movies)[0] : undefined;
     one(
       'genre-picks',
@@ -458,7 +460,7 @@ function PlayerHome() {
     one(
       'podcasts',
       'Your podcasts',
-      (podcasts.data ?? []).slice(0, 20).map((p) => ({
+      (podcasts.data ?? []).slice(0, 50).map((p) => ({
         key: `podcast:${p.id}`,
         title: p.title,
         subtitle: p.author ?? undefined,
@@ -509,8 +511,23 @@ function PlayerHome() {
         );
     }
     one(MEMORIES_ROW, 'On this day', memoryCards(memories.data ?? []));
+    // a collection's own row: one card a title, and still a few of them after that
+    for (const [id, row] of homeCols) {
+      const cards = once(row.cards, 60);
+      if (cards.length >= HOME_ROW_MIN) out[id] = [{ ...row, cards }];
+    }
+    // every row but continue gets the same watched check and bar, whatever
+    // made its cards (collections, genres, a library's own rows...)
+    for (const [id, list] of Object.entries(out)) {
+      if (id === 'continue') continue;
+      out[id] = list.map((r) => ({
+        ...r,
+        cards: withWatched(r.cards, cat?.watched, cat?.progress),
+      }));
+    }
     return out;
   }, [
+    homeCols,
     copies,
     libraries,
     memories.data,
@@ -590,7 +607,7 @@ function PlayerHome() {
             title="SoulSync Discovery Playlists"
             more={{ to: '/player/music?tab=playlists', label: `All ${discoverCards.length}` }}
           >
-            {discoverCards.slice(0, 24).map((pl) => (
+            {discoverCards.slice(0, 50).map((pl) => (
               <DiscoverCard key={pl.key} card={pl} />
             ))}
           </Rail>,
@@ -607,7 +624,11 @@ function PlayerHome() {
           cards={row.cards}
           more={row.more}
           actionsFor={
-            r.id === 'continue' || r.id.startsWith('lib-continue:') ? continueActions : undefined
+            r.id === 'continue' || r.id.startsWith('lib-continue:')
+              ? continueActions
+              : r.id === 'youtube'
+                ? youtubeActions
+                : undefined
           }
           onOpen={r.id === MEMORIES_ROW ? playMemory : undefined}
         />,
@@ -629,7 +650,9 @@ function PlayerHome() {
       {billboard ? <Billboard slides={slides} /> : <h1 className={s.pageTitle}>Home</h1>}
 
       <div className={billboard ? s.homeRows : undefined}>
+        <SentToYouRow />
         {drawn}
+        {loading ? null : <ReviewedRow />}
         {loading ? <SkeletonRail /> : null}
 
         {nothing ? (

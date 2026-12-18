@@ -105,9 +105,20 @@ export interface VideoProfile {
   prefer_repack?: boolean;
   audio_language_mode?: string;
   audio_languages?: string[];
+  /** #2556: the language fallback policy, all opt in */
+  untagged_audio?: string;
+  multi_audio?: string;
+  audio_fallback?: boolean;
+  fallback_subtitle_language?: string;
+  language_first?: boolean;
+  verify_languages?: boolean;
   library?: string;
   max_movie_gb?: number;
   max_episode_gb?: number;
+  season_pack_preference?: string;
+  season_pack_min_missing?: number;
+  max_season_pack_gb?: number;
+  max_season_pack_episode_gb?: number;
   preferred_movie_gb?: number;
   preferred_episode_gb?: number;
   min_seeders?: number | null;
@@ -254,19 +265,31 @@ export function VideoQualitySections() {
   const shown = useVideoShown();
   const [profiles, setProfiles] = useState<Named[]>([]);
   const [selectedId, setSelectedId] = useState(0);
-  const [profile, setProfile] = useState<VideoProfile | null>(null);
   const [formats, setFormats] = useState<Format[]>([]);
   const [defaults, setDefaults] = useState<Record<string, number> | null>(null);
   const [defaultsBusy, setDefaultsBusy] = useState<string | null>(null);
   // each re-render of the rows the page did put the saved values back in its
   // uncontrolled fields: the key goes up with it
   const [rows, setRows] = useState(0);
-  const latest = useRef({ selectedId, profile, profiles });
-  latest.current = { selectedId, profile, profiles };
+  const latest = useRef({ selectedId, profiles });
+  const pendingSaves = useRef(new Map<number, symbol>());
   const nameField = useRef<HTMLInputElement>(null);
 
   const named = selectedId > 0;
-  const selected = profiles.find((p) => p.id === selectedId) || profiles[0];
+  const selected = profiles.find((p) => p.id === selectedId);
+  const profile = selected?.profile ?? null;
+
+  function updateProfiles(update: (list: Named[]) => Named[]) {
+    const next = update(latest.current.profiles);
+    latest.current.profiles = next;
+    setProfiles(next);
+  }
+
+  function updateProfile(id: number, profile: VideoProfile, name?: string) {
+    updateProfiles((list) =>
+      list.map((p) => (p.id === id ? { ...p, name: name ?? p.name, profile } : p)),
+    );
+  }
 
   async function loadFormats() {
     try {
@@ -294,10 +317,9 @@ export function VideoQualitySections() {
       if (!d || !Array.isArray(d.profiles) || !d.profiles.length) return;
       const want = pick ?? latest.current.selectedId;
       const cur = d.profiles.find((p) => p.id === want) || d.profiles[0];
-      setProfiles(d.profiles);
-      setSelectedId(cur.id);
-      setProfile(cur.profile);
-      setRows((n) => n + 1);
+      const loaded = d.profiles;
+      updateProfiles(() => loaded);
+      pickProfile(cur.id);
       // a deleted profile may have been a default
       setDefaults(null);
       void loadKindDefaults();
@@ -312,36 +334,30 @@ export function VideoQualitySections() {
   }, [shown]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /** settings.js saveQuality: the selected profile, named or the Default */
-  async function save(next: VideoProfile | null = latest.current.profile, silent = true) {
-    if (!next) return;
+  async function save() {
     const { selectedId: id, profiles: all } = latest.current;
+    const cur = all.find((p) => p.id === id);
+    if (!cur) return;
+    const token = Symbol();
+    pendingSaves.current.set(id, token);
     try {
-      if (id > 0) {
-        const cur = all.find((p) => p.id === id);
-        const name = nameField.current?.value.trim() || cur?.name || 'Unnamed profile';
-        const d = await postJson<{ profile?: VideoProfile; name?: string }>(
-          `${QUALITY_URL}/profiles`,
-          {
-            id,
-            name,
-            profile: next,
-          },
-        );
-        if (d?.profile) {
-          const saved = d.profile;
-          setProfile(saved);
-          setProfiles((list) =>
-            list.map((p) => (p.id === id ? { ...p, name: d.name ?? p.name, profile: saved } : p)),
-          );
-        }
-        if (!silent) toast('Quality profile saved', 'success');
-        return;
+      const name = nameField.current?.value.trim() || cur.name || 'Unnamed profile';
+      const result =
+        id > 0
+          ? await postJson<{ profile?: VideoProfile; name?: string }>(`${QUALITY_URL}/profiles`, {
+              id,
+              name,
+              profile: cur.profile,
+            })
+          : { profile: await postJson<VideoProfile>(QUALITY_URL, cur.profile), name: undefined };
+      // The editor may now show another profile, or have a newer edit to this one.
+      if (result?.profile && pendingSaves.current.get(id) === token) {
+        updateProfile(id, result.profile, result.name);
       }
-      const d = await postJson<VideoProfile>(QUALITY_URL, next);
-      if (d) setProfile(d);
-      if (!silent) toast('Quality profile saved', 'success');
     } catch {
       // ignore
+    } finally {
+      if (pendingSaves.current.get(id) === token) pendingSaves.current.delete(id);
     }
   }
 
@@ -350,22 +366,17 @@ export function VideoQualitySections() {
 
   /** a change to the profile on screen, saved at once */
   function change(update: (p: VideoProfile) => VideoProfile) {
-    const cur = latest.current.profile;
+    const { selectedId: id, profiles: all } = latest.current;
+    const cur = all.find((p) => p.id === id);
     if (!cur) return;
-    const next = update(cur);
-    setProfile(next);
-    latest.current.profile = next;
-    void save(next);
+    updateProfile(id, update(cur.profile));
+    void save();
   }
 
   function pickProfile(id: number) {
-    const cur = profiles.find((p) => p.id === id);
-    setSelectedId(id);
     latest.current.selectedId = id;
-    if (cur) {
-      setProfile(cur.profile);
-      setRows((n) => n + 1);
-    }
+    setSelectedId(id);
+    setRows((n) => n + 1);
   }
 
   async function newProfile() {
@@ -429,7 +440,7 @@ export function VideoQualitySections() {
         toast(d?.error || 'Couldn’t save what it’s for', 'error');
         return;
       }
-      setProfiles((all) =>
+      updateProfiles((all) =>
         all.map((p) =>
           p.id === id ? { ...p, media_type: (d.media_type as Named['media_type']) ?? null } : p,
         ),
@@ -776,6 +787,111 @@ export function VideoQualitySections() {
             }
           />
         </Row>
+        {/* #2556: what a release name can't say, and the subtitle fallback */}
+        <Row
+          sub
+          label="No language tag"
+          htmlFor="vq-untagged"
+          hidden={!p || langMode === 'off'}
+          help="Most releases tag only audio that isn't English. For shows first made in another language, Unknown lets the file decide instead."
+        >
+          <Segmented
+            id="vq-untagged"
+            label="No language tag"
+            itemAttr="data-vq-untagged"
+            value={p?.untagged_audio === 'unknown' ? 'unknown' : 'english'}
+            options={[
+              { value: 'english', label: 'English' },
+              { value: 'unknown', label: 'Unknown' },
+            ]}
+            onChange={(v) => change((cur) => ({ ...cur, untagged_audio: v }))}
+          />
+        </Row>
+        <Row
+          sub
+          label="MULTI / dual audio"
+          htmlFor="vq-multi"
+          hidden={!p || langMode === 'off'}
+          help="MULTI doesn't say which tracks are in it. Unknown gives it no head start and lets the file decide."
+        >
+          <Segmented
+            id="vq-multi"
+            label="MULTI / dual audio"
+            itemAttr="data-vq-multi"
+            value={p?.multi_audio === 'unknown' ? 'unknown' : 'match'}
+            options={[
+              { value: 'match', label: 'Counts as a match' },
+              { value: 'unknown', label: 'Unknown' },
+            ]}
+            onChange={(v) => change((cur) => ({ ...cur, multi_audio: v }))}
+          />
+        </Row>
+        <Row
+          sub
+          label="Original audio with subtitles"
+          htmlFor="vq-fallback"
+          hidden={!p || langMode === 'off'}
+          help="When your language isn't out, take the original audio with full subtitles in the language below. It ranks below a release in your language."
+        >
+          <Switch
+            id="vq-fallback"
+            checked={!!p?.audio_fallback}
+            onChange={(event) => {
+              const yes = event.target.checked;
+              change((cur) => ({ ...cur, audio_fallback: yes }));
+            }}
+          />
+        </Row>
+        <Row
+          sub
+          field
+          label="Subtitle language"
+          htmlFor="vq-fallback-subs"
+          hidden={!p || langMode === 'off' || !p.audio_fallback}
+        >
+          <Select
+            id="vq-fallback-subs"
+            value={p?.fallback_subtitle_language || 'en'}
+            onChange={(event) => {
+              const v = event.target.value;
+              change((cur) => ({ ...cur, fallback_subtitle_language: v }));
+            }}
+            options={LANG_ORDER.map((k) => ({ value: k, label: LANG_LABEL[k] || k }))}
+          />
+        </Row>
+        <Row
+          sub
+          label="Language before quality"
+          htmlFor="vq-lang-first"
+          hidden={!p || langMode === 'off'}
+          help="A release in your language beats a better quality tier. Your size caps, rejects and enabled tiers still apply."
+        >
+          <Switch
+            id="vq-lang-first"
+            checked={!!p?.language_first}
+            onChange={(event) => {
+              const yes = event.target.checked;
+              change((cur) => ({ ...cur, language_first: yes }));
+            }}
+          />
+        </Row>
+        <Row
+          sub
+          label="Check the file after download"
+          htmlFor="vq-verify-langs"
+          hidden={!p || langMode === 'off'}
+          help="Reads the file's audio and subtitle tracks before filing it. One with neither your language nor the fallback isn't filed: the wish stays wanted, that release is skipped next time, and the file waits on the Import page."
+          more="A forced subtitle track (signs and foreign lines only) doesn't count as subtitles. Subtitles that come with the release count, and so do ones SoulSync fetches when subtitle downloads are on for that language. A file whose tracks name no language is filed as before."
+        >
+          <Switch
+            id="vq-verify-langs"
+            checked={!!p?.verify_languages}
+            onChange={(event) => {
+              const yes = event.target.checked;
+              change((cur) => ({ ...cur, verify_languages: yes }));
+            }}
+          />
+        </Row>
         <Row
           label="Save to"
           htmlFor="vq-library"
@@ -863,6 +979,68 @@ export function VideoQualitySections() {
           key={`sd-${rows}`}
           value={p ? seedersOf(p) : 1}
           commit={(v) => change((cur) => ({ ...cur, min_seeders: v }))}
+        />
+      </Card>
+
+      <SectionLabel title="Season packs" hint="TV acquisition rules" />
+      <Card>
+        <Row
+          label="Season pack preference"
+          htmlFor="vq-pack-pref"
+          help="Choose whether TV searches try season packs first or individual episodes. Individual shows can override this in their Manage panel."
+        >
+          <Segmented
+            id="vq-pack-pref"
+            label="Season pack preference"
+            itemAttr="data-vq-pack-pref"
+            value={p?.season_pack_preference || 'prefer_packs'}
+            options={[
+              { value: 'prefer_packs', label: 'Prefer packs' },
+              { value: 'prefer_episodes', label: 'Prefer episodes' },
+              { value: 'packs_only', label: 'Packs only' },
+              { value: 'episodes_only', label: 'Episodes only' },
+            ]}
+            onChange={(v) => change((cur) => ({ ...cur, season_pack_preference: v }))}
+          />
+        </Row>
+        <Slider
+          key={`spmin-${rows}`}
+          id="vq-pack-min-missing"
+          labelId="vq-pack-min-label"
+          title="Min missing episodes"
+          min="1"
+          max="24"
+          step="1"
+          value={p?.season_pack_min_missing ?? 3}
+          label={(v) => `${v} eps`}
+          parse={(raw) => parseInt(raw, 10) || 3}
+          commit={(v) => change((cur) => ({ ...cur, season_pack_min_missing: v }))}
+        />
+        <Slider
+          key={`spmax-${rows}`}
+          id="vq-pack-max-size"
+          labelId="vq-pack-max-label"
+          title="Max total pack size"
+          min="0"
+          max="200"
+          step="1"
+          value={p?.max_season_pack_gb || 0}
+          label={sizeLabel}
+          parse={(raw) => parseInt(raw, 10) || 0}
+          commit={(v) => change((cur) => ({ ...cur, max_season_pack_gb: v }))}
+        />
+        <Slider
+          key={`spep-${rows}`}
+          id="vq-pack-ep-avg"
+          labelId="vq-pack-ep-avg-label"
+          title="Max avg episode in pack"
+          min="0"
+          max="20"
+          step="0.5"
+          value={p?.max_season_pack_episode_gb || 0}
+          label={(v) => (v > 0 ? `${v} GB/ep` : 'No limit')}
+          parse={(raw) => parseFloat(raw) || 0}
+          commit={(v) => change((cur) => ({ ...cur, max_season_pack_episode_gb: v }))}
         />
       </Card>
 

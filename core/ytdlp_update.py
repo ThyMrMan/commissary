@@ -28,6 +28,12 @@ one thing worse than not updating is a settings button that hangs the server.
 from __future__ import annotations
 
 import json
+import os
+import re
+import shutil
+import sys
+import sysconfig
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 STABLE = "stable"
@@ -38,20 +44,80 @@ PYPI_URL = "https://pypi.org/pypi/yt-dlp/json"
 _TIMEOUT = 300          # pip over a slow link; still bounded
 
 
+def overlay_dir() -> Path:
+    """Dedicated writable package folder persisted beside SoulSync's data so
+    in-app yt-dlp updates work in Docker even when /opt/venv is owned by root."""
+    explicit = os.environ.get("SOULSYNC_PY_PACKAGES", "").strip()
+    if explicit:
+        return Path(explicit)
+    db_path = os.environ.get("DATABASE_PATH", "").strip()
+    if db_path:
+        return Path(db_path).resolve().parent / "py_packages"
+    return Path("data").resolve() / "py_packages"
+
+
+def activate_overlay_dir(target: Optional[Path] = None) -> Optional[str]:
+    """Prepend the persisted writable package folder to sys.path so updated
+    yt-dlp packages win over the container image's read-only /opt/venv."""
+    d = Path(target) if target is not None else overlay_dir()
+    if not d.is_dir():
+        return None
+    s = str(d)
+    if s not in sys.path:
+        sys.path.insert(0, s)
+    return s
+
+
+def _env_is_writable() -> bool:
+    """True when the active Python's site-packages directory is writable."""
+    try:
+        purelib = sysconfig.get_path("purelib")
+        return bool(purelib) and os.access(purelib, os.W_OK)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def normalize_channel(channel: Any) -> str:
     """Anything unrecognised becomes the default rather than an error — a bad
     stored setting must not make the button unusable."""
     return STABLE if str(channel or "").strip().lower() == STABLE else NIGHTLY
 
 
-def pip_command(channel: Any, python: str) -> List[str]:
+def pip_command(channel: Any, python: str, *, target_dir: Optional[str] = None) -> List[str]:
     """The exact install command. ``[default]`` matches what yt-dlp documents, and
     ``--pre`` is the only thing that separates nightly from stable on PyPI."""
     cmd = [str(python), "-m", "pip", "install", "-U"]
+    if target_dir:
+        cmd.extend(["--target", str(target_dir)])
     if normalize_channel(channel) == NIGHTLY:
         cmd.append("--pre")
     cmd.append("yt-dlp[default]")
     return cmd
+
+
+def uv_command(channel: Any, python: str, *, target_dir: Optional[str] = None,
+               uv: Optional[str] = None) -> Optional[List[str]]:
+    """the same install through uv, for an environment uv built (``uv venv``
+    adds no pip: the proxmox community script, #2452). None when uv isn't on
+    PATH."""
+    uv = uv or shutil.which("uv")
+    if not uv:
+        return None
+    cmd = [str(uv), "pip", "install", "-U", "--python", str(python)]
+    if target_dir:
+        cmd.extend(["--target", str(target_dir)])
+    if normalize_channel(channel) == NIGHTLY:
+        cmd.extend(["--prerelease", "allow"])
+    cmd.append("yt-dlp[default]")
+    return cmd
+
+
+def _no_pip(out: Any, err: Any) -> bool:
+    return "no module named pip" in ("%s\n%s" % (out or "", err or "")).lower()
+
+
+# uv's "nothing changed" line: "Checked 3 packages" (older uv: "Audited")
+_UV_NOTHING_NEW = re.compile(r"^\s*(checked|audited) \d+ packages?\b", re.M)
 
 
 def _version_key(v: Any) -> tuple:
@@ -169,7 +235,11 @@ def interpret_result(returncode: Any, stdout: Any = "", stderr: Any = "",
         code = 1
 
     if code == 0:
-        if "already satisfied" in low and "installed" not in low.split("already satisfied")[-1]:
+        nothing_new = ("already satisfied" in low
+                       and "installed" not in low.split("already satisfied")[-1])
+        if not nothing_new and "installed" not in low:
+            nothing_new = bool(_UV_NOTHING_NEW.search(low))
+        if nothing_new:
             return {"ok": True, "changed": False, "restart_required": False,
                     "message": "Already on the newest build — nothing to update.",
                     "detail": out.strip()}
@@ -191,8 +261,9 @@ def interpret_result(returncode: Any, stdout: Any = "", stderr: Any = "",
                 "detail": out.strip()}
     if "no module named pip" in low or "no such file" in low:
         return {"ok": False, "restart_required": False,
-                "message": "pip isn't available to this Python, so SoulSync can't install "
-                           "anything. Update yt-dlp yourself in that environment.",
+                "message": "pip isn't available to this Python and uv isn't installed, so "
+                           "SoulSync can't install anything. Install uv (or add pip to the "
+                           "environment), or update yt-dlp yourself there.",
                 "detail": out.strip()}
     if ("could not find a version" in low or "no matching distribution" in low
             or "temporary failure in name resolution" in low or "network is unreachable" in low
@@ -213,30 +284,82 @@ def interpret_result(returncode: Any, stdout: Any = "", stderr: Any = "",
 
 
 def run_update(channel: Any = DEFAULT_CHANNEL, *, python: Optional[str] = None,
-               runner: Optional[Callable] = None) -> Dict[str, Any]:
-    """Install the newest yt-dlp on ``channel``. ``runner(cmd, timeout)`` returns
-    ``(returncode, stdout, stderr)``; injected so this is testable without touching
-    the real environment."""
-    import sys
-    cmd = pip_command(channel, python or sys.executable)
+               runner: Optional[Callable] = None,
+               target_dir: Optional[str] = None) -> Dict[str, Any]:
+    """Install the newest yt-dlp on ``channel``. When the Python environment
+    isn't writable (e.g. Docker /opt/venv owned by root), falls back cleanly to
+    SoulSync's persisted writable ``overlay_dir()`` via ``pip --target``."""
+    py = python or sys.executable
     before = installed_version()
     if runner is None:
         def runner(c, timeout):
             import subprocess
             p = subprocess.run(c, capture_output=True, text=True, timeout=timeout)
             return p.returncode, p.stdout, p.stderr
+
+    used_overlay = False
+    chosen_target = target_dir
+    if chosen_target is None and not _env_is_writable():
+        d = overlay_dir()
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            chosen_target = str(d)
+            used_overlay = True
+        except OSError:
+            chosen_target = None
+
+    def install_cmd(target):
+        return pip_command(channel, py, target_dir=target)
+
+    cmd = install_cmd(chosen_target)
     try:
         code, out, err = runner(cmd, _TIMEOUT)
     except Exception as e:   # noqa: BLE001 - a timeout or a missing python must not 500
         return {"ok": False, "restart_required": False,
                 "message": "Couldn't run pip: %s" % e, "detail": "", "channel":
                 normalize_channel(channel)}
+
+    # an environment uv built has no pip: the same install through uv, and
+    # every retry below goes through uv too
+    if code != 0 and _no_pip(out, err):
+        uv = shutil.which("uv")
+        if uv:
+            def install_cmd(target):
+                return uv_command(channel, py, target_dir=target, uv=uv)
+            try:
+                code, out, err = runner(install_cmd(chosen_target), _TIMEOUT)
+            except Exception as exc:  # noqa: BLE001
+                code, out, err = 1, "", "uv failed: %s" % exc
+
+    # If the environment looked writable (or was mocked) but pip still hit a
+    # permission / read-only / externally-managed error, retry into overlay_dir().
+    combined_low = f"{out or ''}\n{err or ''}".lower()
+    perm_failed = code != 0 and any(
+        tok in combined_low
+        for tok in ("permission denied", "errno 13", "externally-managed", "read-only file system")
+    )
+    if perm_failed and chosen_target is None:
+        d = overlay_dir()
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            chosen_target = str(d)
+            used_overlay = True
+            code, out, err = runner(install_cmd(chosen_target), _TIMEOUT)
+        except Exception as exc:  # noqa: BLE001
+            err = f"{err}\noverlay fallback failed: {exc}".strip()
+
+    if code == 0 and chosen_target:
+        activate_overlay_dir(Path(chosen_target))
+
     res = interpret_result(code, out, err, installed_before=before)
+    if res.get("ok") and used_overlay and res.get("changed"):
+        res["overlay_dir"] = chosen_target
     res["channel"] = normalize_channel(channel)
     res["previous_version"] = before
     return res
 
 
 __all__ = ["STABLE", "NIGHTLY", "DEFAULT_CHANNEL", "PYPI_URL", "normalize_channel",
-           "pip_command", "parse_pypi", "installed_version", "is_behind",
+           "overlay_dir", "activate_overlay_dir",
+           "pip_command", "uv_command", "parse_pypi", "installed_version", "is_behind",
            "interpret_result", "run_update"]

@@ -292,7 +292,7 @@ While sign-in is **OIDC only** there's no password: the invite page sends the pe
 
 **Import from Plex** lists everyone your Plex server is shared with: your Plex friends and home users who can see this server, with their Plex picture and name. Someone who already has a profile linked to their Plex account shows **In SoulSync as** that profile and can't be imported twice. When a profile only looks like them (the same name, or their Plex home user link), pick **Link to** that profile or **New profile**.
 
-Tick people one by one or **Pick everyone new**, choose the template **New profiles follow** (the one in **New people start as** unless you change it) and press **Import**. Each new profile gets their Plex name and picture and is linked to their Plex account, so **Sign in with Plex** lands on it any time, even with new Plex sign-ups turned off. Seerr clients see them as Plex users right away, before they ever sign in. Managed home users have no Plex login of their own, so they get in with a password or the profile picker instead. Sign in with Plex has to be on under **System > Security** for anyone to use it.
+Tick people one by one or **Pick everyone new**, choose the template **New profiles follow** (the one in **New people start as** unless you change it) and press **Import**. Each new profile gets their Plex name and picture and is linked to their Plex account, so **Sign in with Plex** lands on it any time, even with new Plex sign-ups turned off. Seerr clients see them as Plex users right away, before they ever sign in. When the Plex account that signs in is a Plex Home, the login screen shows everyone in the home, asks for the PIN of anyone who has one, and signs the person picked in to their own profile. A managed user never gets the home admin's rights. Sign in with Plex has to be on under **System > Security** for anyone to use it.
 
 ## Sign in with Plex or OIDC
 
@@ -370,7 +370,7 @@ The card at the top of **My Account** says which one you are on.
 Your plays are yours. Two switches under **My Account → Your listening** (the admin has them too):
 
 - **Share my listening**: off for everyone, including profiles that existed before this switch. A **Blend** on Discover (a mix of what you and someone else play) is only made when you both have it on. The first time you open Made For You, Discover asks once; **Not now** stops the asking and leaves it off. With several people sharing, you get blends with the three whose taste is closest to yours (most artists in common).
-- **Private session**: while it's on, what you play in SoulSync's player isn't saved at all, so it never reaches your stats, mixes, blends or scrobbles. It turns itself off after 6 hours. Plays you make in a Plex, Jellyfin or Navidrome app are read from the server's own history, so those still count.
+- **Private session**: while it's on, what you play in SoulSync's player isn't saved at all, so it never reaches your stats, mixes, blends or scrobbles. It turns itself off after 6 hours. Plays you make in a Plex, Jellyfin or Navidrome app are read from the server's own history, so those still count. For one playlist instead of everything, turn on **Don't count plays from this playlist** in that playlist's Settings.
 
 Profiles without a listening source of their own all play into the shared history, so that history only counts as shared when **everyone** on it has Share my listening on. Profiles that are turned off don't count. Install-wide shelves (the seasonal Rewind) read the shared history plus the own history of people who share; your mix recipes only ever read your own plays.
 
@@ -385,7 +385,7 @@ Your own plays can scrobble to your own accounts, from the moment you turn it on
 - **ListenBrainz**: once your token is connected, flip **Scrobble your plays to ListenBrainz**
 - **Last.fm**: **Sign in** under the Last.fm row. Writing scrobbles needs you to sign in to Last.fm once (reading them only needed your username). This needs the admin to have added a Last.fm API key and secret in Settings.
 
-Your plays never go to the admin's accounts, and the admin's never go to yours.
+Your plays never go to the admin's accounts, and the admin's never go to yours. A play sent to ListenBrainz carries the song's MusicBrainz ids (recording, release, release group and artists), its ISRC, length and track number from your library, so ListenBrainz files it under exactly that recording. They're only sent when the play really is the library song it's linked to (its title and an artist agree); otherwise it goes as a plain listen.
 
 When the web player starts a song, your accounts show it as **now playing**. A play is sent as soon as it counts as a scrobble (half the song or 4 minutes, whichever comes first) rather than in the next 5-minute batch; if a service is down, the batch tries again later.
 `
@@ -434,6 +434,12 @@ To turn it on you have to be signed in with OIDC yourself, and every profile tha
 
 Passwords aren't deleted. They just aren't used, and work again when the switch is off. The admin's password can't be removed while login mode is on, because it's the way back in.
 
+**No client secret:** if your provider's client is a public one, turn on **No client secret**. SoulSync then relies on PKCE alone and only works with a provider that says it supports S256.
+
+**Signing out** of SoulSync also signs you out at the provider (its sign-out page), so the sign-in button doesn't let you straight back in. Some providers want the **Sign-out return address** registered. Turn **Sign out at the provider too** off to keep the provider's session.
+
+**Admins by group** is off by default: nobody becomes an admin from the provider. Turn it on and fill in **Admin groups**, and someone in one of them gets an admin profile the first time they sign in. Only then: a later sign-in never changes what a profile can do.
+
 **If the provider is down:** set \`SOULSYNC_OIDC_ONLY_OVERRIDE=off\` on the container and restart. OIDC only is off while it's set (the saved setting stays on), so you can sign in with the admin password and fix things. An amber shield joins the buttons at the bottom right for admins as a reminder. Remove the variable and restart to turn OIDC only back on.
 
 ## Auth proxy header
@@ -443,6 +449,27 @@ Behind Authelia, Authentik or oauth2-proxy, Settings > Security > Reverse proxy 
 SoulSync only believes that header when the request comes straight from an address in **Trusted proxy addresses**: your proxy's IP or a range, like \`172.18.0.2\` or \`172.18.0.0/16\` (one per line or comma separated). It checks the address that really connected, never \`X-Forwarded-For\`, so nobody can fake their way onto the list.
 
 **The list starts empty, and an empty list means the header is ignored.** If you set the header before this list existed, people now get the PIN screen until you add the proxy's address; Help > Health shows a warning until you do. To find the address, check the proxy container's IP (\`docker inspect\`) or the Docker network's range.
+
+### Proxy users as profiles
+
+Link a proxy username to a profile and the proxy signs that person straight in, no picker and no password. Two ways:
+
+- **You link it**: People > the person > **Auth proxy username**. You confirm it's you first.
+- **They link it**: after they sign in once (with their password, or by picking their profile with its PIN), SoulSync asks once per visit whether to link the name the proxy sent. They enter their password or PIN to prove the profile is theirs. A profile with neither can only be linked by you.
+
+One username, one profile. The Guest never gets one.
+
+**Make profiles for new proxy users** (off by default) gives someone the proxy lets in, who isn't linked yet, a new profile on the sign-up template. With a **Groups header** (like \`Remote-Groups\`), **Templates by group** picks a different template for the first group they're in. A group makes someone an admin only if you put it in **Admin groups**; empty means nobody. All of this happens once, when the profile is made: a later visit with other groups never changes what a profile can do. Change people in People.
+
+A session the proxy signed in lasts while the proxy keeps sending the same username. Set **Sign-out address** to your proxy's sign-out page, or signing out of SoulSync signs you straight back in through the proxy. While sign-in is OIDC only, the proxy signs nobody in.
+
+## Confirm it's you
+
+Making an API key or an invite, downloading or restoring a backup or the encryption key, deleting a profile, making someone an admin, setting a PIN, password or recovery question, connecting OIDC or Plex, and changing anything in Security ask for your password again first (or your PIN if you have no password, or a fresh sign-in at your OIDC provider). One confirm lasts 15 minutes; change it under Security > **Confirm it's you**. A profile with no password, PIN or OIDC connection isn't asked. While sign-in is OIDC only, only a fresh OIDC sign-in counts.
+
+## Your own API keys
+
+Everyone can have API keys that act as their own profile, from **My Account > API keys**, once you turn on **Let members make their own API keys** under System > API (admins always can). A key is shown once. It can only be as much as the profile is: **Read** looks around, **Playback** also plays, **Requests** also asks for things, and **Admin** is only for admins. If the profile is turned off, deleted, or loses what the key needs, the key stops. You can see and revoke anyone's keys in People.
 `
         },
         {
@@ -539,7 +566,7 @@ With **Let them change it** on, they can change what shows in **Customize**, and
 
 A profile that can only use the video side can't hide it, since it would have nothing left.
 
-Once **every** profile has Podcasts or Audiobooks hidden, an admin sees **Also pause its background jobs** under it. Paused, its scheduled checks and downloads stop. If anyone turns the part back on, they start again by themselves. **Run now** on the Automations page always works. The video side's jobs have their own switch on the video Automations page.
+Once **every** profile has Podcasts, Audiobooks or Movies & TV hidden, an admin sees **Also pause its background jobs** under it. Paused, its scheduled checks and downloads stop. For Movies & TV that is all of the video side's background work: no video library scans (not even of a Plex or Jellyfin you connected for music), no preview thumbnails, no skip markers, no video enrichment or AI subtitles, and none of the video automations. If anyone turns the part back on, they start again by themselves. **Run now** on the Automations page always works. Setup pauses what you didn't pick it for: answer music only and the video side stays still.
 
 First-run setup asks what SoulSync is for and starts you off with the rest hidden. A music-only install, for example, starts without podcasts, audiobooks and the video side. Profiles that existed before see a one-time card above **Customize** until they pick something (**Keep everything** counts).
 `
@@ -595,18 +622,71 @@ Nothing is opened on your router unless you ask. Pick one:
 
 - **Automatic remote access (UPnP / NAT-PMP)**: off by default. Switch it on in Settings > Devices and SoulSync asks your router to open its app port (8443, or 8444 and up when the router uses 8443 itself) and shows the address it got. Not every router allows it; when none answers it says so and you forward the port yourself. In Docker, publish that port (see docker-compose.yml).
 - **Forward a port** on your router to this server, and put https in front of it (a reverse proxy with a certificate).
-- **Cloudflare Tunnel**: runs next to SoulSync, gives it an https address, no ports opened. Use the tunnel's address as the remote address.
-- **Tailscale**: your phone and this server on one private network. Add the server's Tailscale name as an extra address. Every device that listens needs Tailscale too.
+- **Cloudflare Tunnel**: runs next to SoulSync, gives it an https address, no ports opened. Set it up from **Reach from anywhere** (see [Remote access when your ISP blocks incoming connections](#docs/remote-blocked)).
+- **Tailscale**: your phone and this server on one private network. SoulSync finds it on the server by itself and lists its addresses. Every device that listens needs Tailscale too.
 - **Your own domain** with a reverse proxy (Caddy, nginx, Traefik) and a certificate.
 
 > [!WARNING]
 > A remote address that starts with **http://** gets a loud warning. Over plain http, passwords, tokens and everything you play cross the internet readable by anyone on the way. Use https.
+
+## Remote access certificates
+
+Home pairing works right away, and so does the app away from home. Until your server has its public certificate it serves a local one it made itself. The app is fine with that: it never trusts a certificate because a CA signed it, it pins exactly the one your server's signed answer names, and keeps trusting that key when the public certificate shows up.
+
+A browser away from home needs two things: **Require sign-in** turned on in Settings > Security (without it SoulSync turns browsers away on that port), and the public certificate from Let's Encrypt (until then the browser shows a certificate warning). Settings > Devices says which one is missing. Casting to a Chromecast uses your home address until the public certificate is there.
+
+Every SoulSync server gets its name under the shared ssync.net, so they share one Let's Encrypt allowance for new certificates. That allowance is several thousand a week now, so a new server gets its certificate in a few minutes. If a limit is ever hit, SoulSync waits it out by itself and Settings > Devices says how long. Renewals don't count against it, so once a server has its certificate it keeps it.
+
+Later each server will count on its own, once ssync.net is on the Public Suffix List: [publicsuffix/list#3703](https://github.com/publicsuffix/list/pull/3703).
 
 ## Check reachability
 
 **Check reachability** makes a one-time link on this server and fetches it through the remote address. An answer that carries the link's secret back proves the address leads to this very server. It runs from the server itself, so it can't prove the wider internet gets in: some routers loop their own public address back inside and some don't.
 
 So it also shows the same link as a QR. Turn wifi off on your phone and open it. The page then says **Reached from** the phone's address, and whether that was outside your network. The link works for 10 minutes.
+`
+        },
+        {
+            id: 'remote-blocked',
+            title: 'Remote Access When Your ISP Blocks Incoming Connections',
+            lede: 'Behind CGNAT or a second router, no port forward works. Two free ways around it, set up from Settings > Devices.',
+            body: `
+**Reach from anywhere** in Settings > Devices answers one question: can the app and your browser get to this server away from home? If not, it says why:
+
+- **CGNAT**: your internet provider shares one public address between many homes. Your router's own internet address is in \`100.64.0.0/10\`, or isn't the address the internet sees. Opening a port can't help. Some providers give you a public IPv4 address if you ask.
+- **A router in front of your router** (the provider's box plus your own): a port opened on yours stops at the one in front. Bridge mode on the front one fixes it.
+- **No port open yet**: automatic remote access is off, or no router answered.
+
+SoulSync works this out on its own: it asks your router for its internet address (read only, nothing is opened) and compares it with the address the pairing service sees. **Test from your phone** is the real proof: a one-time link to open with wifi off.
+
+## Tailscale (best for most people)
+
+A private network between your own devices, free for personal use. Movies, shows and music all work, and nothing on your router changes.
+
+1. **Put Tailscale on this server** and sign in. The card finds it by itself: its \`100.x\` address, and its MagicDNS name when the \`tailscale\` command is there. In Docker, install it on the host (simplest), or run a \`tailscale/tailscale\` sidecar with SoulSync on \`network_mode: service:tailscale\`, then click **Look again**.
+2. **Put Tailscale on your phone or TV** (Play Store, App Store, Android TV) and sign in to the same account. When the \`tailscale\` command is on the server, the card lists the phones and TVs it sees.
+3. **Test from your phone**: wifi off, Tailscale on, open the link. The card says **Your phone reached this server through Tailscale**.
+4. **Use it.** The SoulSync app tries the Tailscale address by itself whenever home doesn't answer. Browsers and music apps use the address the card shows (like \`http://box.tail1234.ts.net:8008\`). In Docker keep port 8443 published as well as 8008.
+
+## Cloudflare Tunnel
+
+A public https address through your own Cloudflare account, for anyone with the link (and the app). You need a free Cloudflare account and a domain you own.
+
+1. In Cloudflare: Zero Trust, Networks, Tunnels, **Create a tunnel**, Cloudflared. Run the command it shows on the SoulSync machine (in Docker, a \`cloudflare/cloudflared\` container on SoulSync's network running \`tunnel run --token ...\`).
+2. Add a **public hostname** (like music.yourdomain.com), service **HTTP**, URL \`localhost:8008\` (in Docker, \`soulsync:8008\`).
+3. Paste the https address into the card and click **Check and save**. It is saved only when it answers as this server.
+
+> [!WARNING]
+> Cloudflare's terms don't allow streaming video through a free tunnel. Use it for music, audiobooks and browsing; for movies and shows away from home, use Tailscale. The app only uses the tunnel when nothing better answers.
+
+Through the tunnel every visitor counts as the internet: with **Require login** off, a browser sees a short notice instead of SoulSync (the app and music apps still work), and home pairing doesn't answer. Keep Cloudflare Access and bot checks off \`/api/\` and \`/rest/\`, or the app can't get through.
+
+## How a lookalike is kept out
+
+- **The tunnel address** has Cloudflare's certificate, not this server's, so the pin can't vouch for it. The server only saves it after fetching \`/api/devices/whoami\` through it with a fresh challenge and checking the answer is signed with its own key. The app does the same with the key it pinned at pairing, and checks the signed address is the one it dialed, before it sends its token there. A host that answers with another key, an old answer, or relays the real server under another name, fails.
+- **The Tailscale address** goes to the app as one of the server's own connect names, so it is pinned to the server's certificate exactly like the home and public ones. Another machine on the tailnet can't pass.
+- Cloudflare itself sees what goes through a tunnel (that is how tunnels work). Tailscale doesn't: the app talks to the server over its pinned https inside the tailnet.
+- Nothing here calls Tailscale's or Cloudflare's servers or uses an account of theirs, and nothing costs money.
 `
         },
         {
@@ -639,11 +719,14 @@ The app shows up under **Paired devices**. **Unpair** it and it stops at once; s
 ## What works
 
 - Browsing by artist, album, genre and folder, album lists (newest, A to Z, by artist, by year, by genre, random, most played, recently played, starred, top rated) and search, including apps that copy the whole library to the phone.
+- **Every credited artist**: an artist who is only a guest or collab partner on a song (no album of their own) is in the artist list and search, with their picture, bio and top songs (just the songs credited to them). An artist's page lists their own albums first, then the ones they're credited on.
 - Playing and downloading for offline. When an app asks for a lower bitrate, songs are converted on the fly to **MP3** or **Opus** (pick which under **Convert to**; needs ffmpeg). Seeking works. **Songs converted at once** (4 by default) caps how many convert together; a song past that waits up to 20 seconds for its turn, then the app is told to try again. It never gets the bigger file instead, so an app on mobile data stays on mobile data sizes. An app that asks for the file as it is (or a bitrate the file already fits) always gets it straight away.
 - Cover art, lyrics (the file's own, a .lrc next to it, then LRCLib; synced lyrics stay synced), artist bios, similar songs and top songs.
 - **Starring** a song adds it to the profile's **Liked Songs**. Albums and artists can be starred and rated too. Starring a song the profile doesn't have adds it to the wishlist for a profile that may download, or makes a request for one that may only ask.
-- **Playlists**: the profile's own playlists can be made and edited in the app. Mirrored playlists and the Daily Mixes show up too, read-only.
-- **Plays** are recorded in SoulSync for that profile, the same as the web player: they feed Listening stats and mixes, and are scrobbled when the profile scrobbles. A **private session** keeps them out. What is playing now goes to Last.fm and ListenBrainz too.
+- **Playlists**: the profile's own playlists can be made and edited in the app. Mirrored playlists and the Daily Mixes show up too, read-only. Syncing the Daily Mixes to your media server as well? Turn off **Show Daily Mixes as playlists** under **Set up a music app** so they don't show twice. A mix the profile keeps as a playlist of the same name only shows once.
+- **Plays** are recorded in SoulSync for that profile, the same as the web player: they feed Listening stats and mixes, and are scrobbled when the profile scrobbles. A **private session** keeps them out. What is playing now goes to Last.fm and ListenBrainz too. A finished listen of a song you don't own yet (played from search) counts the same way.
+- **Show missing album tracks** (under **Show unowned songs and stream on the fly**): an album's tracks you don't have show in it too, in their place, and play on the fly. A song you already have as a single or on another release stays out, so nothing streams that's already on disk. Starring or replaying one gets it for that album (an admin's star wants that exact track, like its heart on the album page).
+- **Show artists and albums you don't have** (also under on the fly, off by default): search lists artists and albums from Deezer after yours, an artist you don't have opens with their releases, top songs and picture, an album you don't have plays on the fly (a song you own plays from your copy), and your own artists' pages list the releases you don't have too. Opening one never downloads anything or touches your library or Watchlist. Starring one makes it a favourite, nothing more.
 - The play queue is kept per app, so you can pick up where you left off.
 
 Each app only ever sees its own profile: that profile's library (its own library when it keeps one), its playlists, stars, ratings, queue and plays. A profile that hides explicit music doesn't see it in the app either. An app can only play: never settings, downloads, people or anything for admins.

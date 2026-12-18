@@ -294,6 +294,8 @@ def allowed_qualities(db, kind) -> list:
 
 ADMIN_ANY = ("/api/video/overlays", "/api/video/import", "/api/video/collections",
              "/api/video/repair",
+             # stream folders (#2565): paths on the server, read and scanned
+             "/api/video/stream-folders",
              "/api/video/server-config", "/api/video/jellyfin", "/api/video/libraries",
              "/api/video/organization", "/api/video/downloads/slskd",
              # the enrichment workers, reads and writes: their status, what
@@ -311,7 +313,10 @@ ADMIN_ANY = ("/api/video/overlays", "/api/video/import", "/api/video/collections
              # server operations the notification panel shows an admin
              # (#2170): disk, roots and monitor health, and the library
              # manager's bulk job. members never see either
-             "/api/video/health", "/api/video/bulk")
+             "/api/video/health", "/api/video/bulk",
+             # skip markers: setting, removing and finding them is the
+             # admin's; the player reads its markers from /api/player/tracks
+             "/api/video/markers")
 
 # config the Settings page writes but content views read: the writes are admin's
 ADMIN_WRITES = ("/api/video/server", "/api/video/downloads/config",
@@ -340,7 +345,9 @@ ADMIN_WRITES = ("/api/video/server", "/api/video/downloads/config",
                 "/api/video/manual-match",
                 "/api/video/files",
                 "/api/video/subtitles/overrides",
-                "/api/video/subtitles/whisper/download")
+                # whisper models: install, cancel, delete, and the quick test
+                "/api/video/subtitles/whisper",
+                "/api/video/subtitles/ai/bench")
 ADMIN_WRITE_SUFFIXES = ("/metadata", "/lock", "/refresh-art", "/monitor",
                         "/quality-profile", "/series-type", "/overrides", "/sync",
                         "/identify", "/identify/release", "/padlock")
@@ -352,6 +359,10 @@ GET_PREFIXES = ("/api/video/downloads/grab", "/api/video/downloads/retry",
                 "/api/video/youtube/download",
                 # manual subtitle download: an explicit download, same as a grab
                 "/api/video/subtitles/manual-download",
+                # making ai subtitles spends the server's cpu, like a grab
+                # spends its disk (cancel rides along: the route lets a
+                # profile stop only its own ask unless it's the admin)
+                "/api/video/subtitles/ai/jobs",
                 # the tab's bulk action spends the same disk and bandwidth
                 "/api/video/wishlist/youtube/download-all",
                 "/api/video/wishlist/add",
@@ -387,6 +398,10 @@ def is_get_action(path: str, method: str) -> bool:
     if method not in WRITES:
         return False
     if _p(path, GET_PREFIXES):
+        return True
+    # following a person from their page is the watchlist's person follow:
+    # it wishes their new work, so it needs the same right
+    if path.startswith("/api/video/person/") and path.endswith("/follow"):
         return True
     return path.startswith("/api/video/youtube/channel/") and path.endswith("/settings")
 

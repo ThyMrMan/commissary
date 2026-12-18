@@ -110,6 +110,9 @@ _NARRATOR_MODES = (NARRATOR_EXACT, NARRATOR_ANY)
 # appears for anyone already running.
 _COLUMN_MIGRATIONS = (
     ("audiobook_downloads", "imported_path", "TEXT DEFAULT ''"),
+    # the download client instance a grab went to ('' = the default client),
+    # from the audiobooks library routing (#2336)
+    ("audiobook_downloads", "client_instance", "TEXT DEFAULT ''"),
     ("audiobook_library", "catalog_asin", "TEXT DEFAULT ''"),
     ("audiobook_library", "match_status", "TEXT DEFAULT 'unmatched'"),
     ("audiobook_library", "match_score", "REAL DEFAULT 0"),
@@ -526,7 +529,9 @@ class AudiobookDatabase:
         if status:
             sql += " AND status = ?"
             params.append(status)
-        sql += " ORDER BY added_at DESC"
+        # newest first; id breaks a tie, so rows added in the same instant
+        # (a batch, or a fast test) come back in a stable order
+        sql += " ORDER BY added_at DESC, id DESC"
         return [self._wishlist_row(row) for row in conn.execute(sql, params)]
 
     def get_wishlist_due(
@@ -834,6 +839,7 @@ class AudiobookDatabase:
         author: str = "",
         bytes_total: int = 0,
         book: Optional[Dict[str, Any]] = None,
+        client_instance: str = "",
     ) -> bool:
         """Remember that a release was handed to a download client.
 
@@ -855,13 +861,13 @@ class AudiobookDatabase:
             conn.execute("""
                 INSERT OR REPLACE INTO audiobook_downloads
                     (download_id, asin, title, author, source, release_title,
-                     release_guid, indexer, client_id, status, progress, bytes_done,
-                     bytes_total, book_json, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'downloading', 0, 0, ?, ?, ?, ?)
+                     release_guid, indexer, client_id, client_instance, status, progress,
+                     bytes_done, bytes_total, book_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'downloading', 0, 0, ?, ?, ?, ?)
             """, (download_id, str(asin or ""), str(title or ""), str(author or ""),
                   str(source or ""), str(release_title or ""), str(release_guid or ""),
-                  str(indexer or ""), str(client_id or ""), int(bytes_total or 0),
-                  _json_dump_book(book), now, now))
+                  str(indexer or ""), str(client_id or ""), str(client_instance or ""),
+                  int(bytes_total or 0), _json_dump_book(book), now, now))
             conn.commit()
             return True
         except sqlite3.Error as exc:

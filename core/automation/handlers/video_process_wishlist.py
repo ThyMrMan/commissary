@@ -36,6 +36,9 @@ from utils.logging_config import get_logger
 
 logger = get_logger("automation.video_process_wishlist")
 
+# when the drain last warned that putting approved requests back failed (#2517)
+_REFILE_WARNED_AT = -1e9
+
 
 # ── pure helpers ──────────────────────────────────────────────────────────────
 def acceptable_candidates(candidates: List[Dict[str, Any]],
@@ -108,7 +111,12 @@ def enqueue_outcome(result: Any) -> Dict[str, Any]:
     profile rejecting one, and conflating them is what made a stuck item report
     "none met your quality profile" about releases it had actually accepted."""
     if isinstance(result, dict):
-        return {"ok": bool(result.get("ok")), "error": result.get("error")}
+        # unsafe: the release itself was refused for a program or shortcut in
+        # it (#2502), not the client refusing a good one
+        out = {"ok": bool(result.get("ok")), "error": result.get("error")}
+        if result.get("unsafe"):
+            out["unsafe"] = True
+        return out
     return {"ok": bool(result), "error": None}
 
 
@@ -325,6 +333,31 @@ def apply_group_overrides(candidates: List[Dict[str, Any]],
     return candidates or []
 
 
+def apply_refused_releases(candidates: List[Dict[str, Any]], refused: set) -> List[Dict[str, Any]]:
+    """Mark releases this title already downloaded and refused at import as
+    rejected. ``refused`` = {(username, filename)} from the download history."""
+    if not refused:
+        return candidates or []
+    for c in candidates or []:
+        if c.get("accepted") and (c.get("username"), c.get("filename")) in refused:
+            c["accepted"] = False
+            c["rejected"] = "already downloaded for this title and refused at import"
+    return candidates or []
+
+
+def _refused_for_item(item: Dict[str, Any], media_type: str) -> set:
+    """The refused pairs for this wished item. Best-effort: a read failure is no filter."""
+    try:
+        from api.video import get_video_db
+        if media_type == "movie":
+            return get_video_db().refused_release_pairs(item.get("tmdb_id"))
+        return get_video_db().refused_release_pairs(
+            item.get("show_tmdb_id"), item.get("season_number"), item.get("episode_number"))
+    except Exception:   # noqa: BLE001 - an assist, never blocks a search
+        logger.debug("refused-release lookup failed", exc_info=True)
+        return set()
+
+
 def item_key(item: Dict[str, Any], media_type: str) -> tuple:
     """Stable identity for de-duping a wished item against active downloads."""
     if media_type == "movie":
@@ -507,6 +540,20 @@ def tmdb_identity(kind: str, tmdb_id: Any) -> Dict[str, Any]:
 # TMDB's own (english) name and the original-language one. each extra name
 # is one more text query per search, so this stays small
 MAX_SEARCH_TITLES = 3
+# and at most this many more, the names the countries you picked know the
+# title by (#2367)
+MAX_REGIONAL_TITLES = 2
+
+
+def _alt_title_countries() -> List[str]:
+    """the countries whose titles a search asks under too (Downloads
+    settings, #2367). [] when unset or unreadable"""
+    try:
+        from api.video import get_video_db
+        from core.video.download_config import normalize_countries
+        return normalize_countries(get_video_db().get_setting("alt_title_countries"))
+    except Exception:   # noqa: BLE001 - an extra name is an assist, never a blocker
+        return []
 
 
 def search_titles(primary: Any, kind: str, tmdb_id: Any) -> List[str]:
@@ -528,7 +575,19 @@ def search_titles(primary: Any, kind: str, tmdb_id: Any) -> List[str]:
             out.append(t)
         if len(out) >= MAX_SEARCH_TITLES:
             break
-    return out
+    # the names the countries you picked know it by (#2367): private
+    # trackers index "Dragons", not "How to Train Your Dragon". asked
+    # right after the library's own name, so they're never the ones cut
+    regional = ident.get("regional") if isinstance(ident.get("regional"), dict) else {}
+    extra = []
+    for country in _alt_title_countries():
+        for t in regional.get(country) or []:
+            t = str(t or "").strip()
+            key = normalize_title(t) if t else ""
+            if t and key and key not in seen and len(extra) < MAX_REGIONAL_TITLES:
+                seen.add(key)
+                extra.append(t)
+    return out[:1] + extra + out[1:]
 
 
 _TITLE_YEAR = re.compile(r"\((\d{4})\)\s*$")
@@ -692,7 +751,9 @@ def build_download_record(item: Dict[str, Any], best: Dict[str, Any], candidates
         "quality_profile_id": item.get("quality_profile_id") or _library_profile(item),
         # a second copy's library (#2029): the import files it there and
         # judges only the copy already in that library
-        "video_library_id": item.get("video_library_id"),
+        "video_library_id": item.get("video_library_id"),        # whose wish it is: a member sees the grab of their own request on
+        # Downloads (it showed only to the admin, #2438)
+        "profile_id": item.get("profile_id"),
     }
     if transport_source == "soulseek":
         rest = [c for c in (candidates or []) if c.get("filename") != best.get("filename")]
@@ -706,6 +767,7 @@ def build_download_record(item: Dict[str, Any], best: Dict[str, Any], candidates
             # stable key to look up that tracker's own seed goal.
             "indexer_id": best.get("indexer_id"),
             "filename": best.get("title") or best.get("filename"), "client_ref": best.get("_client_ref"),
+            "client_id": best.get("_client_id"), "routing_key": best.get("_routing_key"),
             "candidates": json.dumps([]), "tried_queries": json.dumps([]), "tried_files": json.dumps([])}
 
 
@@ -1034,11 +1096,12 @@ def _search_one_source(source: str, item: Dict[str, Any], media_type: str):
     else:
         return None, "unsupported source %r" % source
     alt = ctx_alt(ctx)
+    pack_ep_cnt = len(item.get("_pack_members") or []) or None
     cands = _evaluate_hits(hits, profile, ctx["scope"], ctx.get("season"), ctx.get("episode"),
                            want_year=ctx.get("year"),
                            want_title=ctx.get("titles") or ctx.get("title"),
                            want_date=ctx.get("air_date"), want_absolute=ctx.get("absolute"),
-                           want_alt=alt)
+                           want_alt=alt, pack_episode_count=pack_ep_cnt)
     for c in cands:
         if source == "torrent" and str(c.get("indexer_id") or "").lower() == "extto":
             c["source"] = "extto"
@@ -1134,9 +1197,11 @@ def _default_search(item: Dict[str, Any], media_type: str):
     snapshot: Dict[str, Any] = {"chain": list(chain), "sources": {}}
     item["_source_snapshot"] = snapshot
     overrides = title_overrides_for_item(item, media_type)
+    refused = _refused_for_item(item, media_type)
     for src in chain:
         cands, err = _search_one_source(src, item, media_type)
         cands = apply_group_overrides(cands, overrides) if cands is not None else None
+        cands = apply_refused_releases(cands, refused) if cands is not None else None
         snapshot["sources"][src] = source_outcome(cands, err)
         if cands is None:
             skips.append("%s skipped — %s" % (src, err or "search didn't run"))
@@ -1187,8 +1252,66 @@ def item_source_chain(item: Dict[str, Any], media_type: str, chain: List[str]) -
 
 
 def _pack_preference_for(item: Dict[str, Any]) -> str:
-    """This show's season-pack preference: auto | prefer | never."""
+    """This show's season-pack preference: auto | prefer | prefer_packs | prefer_episodes | packs_only | episodes_only | never."""
     return str(title_overrides_for_item(item, "episode").get("pack_preference") or "auto")
+
+
+def _effective_pack_mode(item: Dict[str, Any], config: Dict[str, Any], profile: Optional[Dict[str, Any]] = None) -> str:
+    """Resolve effective season pack mode (#2345):
+    prefer_packs | prefer_episodes | packs_only | episodes_only."""
+    aliases = {"prefer": "prefer_packs", "never": "episodes_only"}
+    show_pref = aliases.get(_pack_preference_for(item), _pack_preference_for(item))
+    if show_pref in ("prefer_packs", "prefer_episodes", "packs_only", "episodes_only", "only"):
+        return show_pref
+    if isinstance(profile, dict):
+        prof_pref = aliases.get(str(profile.get("season_pack_preference") or ""),
+                                str(profile.get("season_pack_preference") or ""))
+        if prof_pref in ("prefer_packs", "prefer_episodes", "packs_only", "episodes_only"):
+            return prof_pref
+    return "prefer_packs" if config.get("season_pack_first", True) is not False else "episodes_only"
+
+
+def _effective_pack_min_missing(config: Dict[str, Any], profile: Optional[Dict[str, Any]] = None) -> int:
+    if isinstance(profile, dict) and profile.get("season_pack_min_missing"):
+        try:
+            return max(1, int(profile["season_pack_min_missing"]))
+        except (TypeError, ValueError):
+            pass
+    try:
+        return max(1, int(config.get("season_pack_min_missing", MIN_SEASON_PACK_EPISODES)))
+    except (TypeError, ValueError):
+        return MIN_SEASON_PACK_EPISODES
+
+
+def _ignored(best: Dict[str, Any], route: Dict[str, Any]) -> bool:
+    """a release on the download ignore list (#2502): the unsafe-file check
+    leaves it alone"""
+    try:
+        from api.video import get_video_db
+        from core.video import download_ignore
+        return bool(download_ignore.matches(
+            download_ignore.load(get_video_db()),
+            names=(best.get("title"), best.get("filename")),
+            trackers=(best.get("username"), best.get("indexer")),
+            category=route.get("category"), info_hash=best.get("info_hash")))
+    except Exception:   # noqa: BLE001 - unreadable: nothing ignored
+        return False
+
+
+def _blocklist_unsafe(item: Dict[str, Any], best: Dict[str, Any], media_type: str, reason) -> None:
+    """put a release refused for unsafe files (#2502) on the blocklist, keyed
+    the way its download row would have been (indexer, release title)"""
+    try:
+        from api.video import get_video_db
+        get_video_db().add_video_blocklist({
+            "kind": media_type, "title": item.get("title") or item.get("show_title"),
+            "media_id": item.get("tmdb_id") or item.get("show_tmdb_id"), "media_source": "tmdb",
+            "season_number": item.get("season_number"), "episode_number": item.get("episode_number"),
+            "username": best.get("username"), "filename": best.get("title") or best.get("filename"),
+            "release_title": best.get("title") or best.get("filename"),
+            "reason": reason or "Unsafe files"})
+    except Exception:   # noqa: BLE001 - the blocklist is an assist, never a blocker
+        logger.debug("unsafe release blocklist write failed", exc_info=True)
 
 
 def _default_enqueue(item: Dict[str, Any], best: Dict[str, Any], candidates: List[Dict[str, Any]],
@@ -1226,15 +1349,23 @@ def _default_enqueue(item: Dict[str, Any], best: Dict[str, Any], candidates: Lis
                         or "EXT.to would not hand over a magnet for this release."}
             best = {**best, "download_url": resolved["magnet"], "magnet_uri": resolved["magnet"]}
         from core.video.client_grab import grab
-        from core.video.libraries import client_category
-        # the category / label of the library it files into (#2029)
-        cat = client_category(get_video_db(), target_dir, transport_source)
-        res = grab(transport_source, best.get("download_url"),
-                   fallback_magnet=best.get("magnet_uri"), **({"category": cat} if cat else {}))
+        from core.video.libraries import client_routing
+        # the client instance, save path and category of the library it files
+        # into (#2029, #2336)
+        route = client_routing(get_video_db(), target_dir, media_type, transport_source)
+        res = grab(transport_source, best.get("download_url"), fallback_magnet=best.get("magnet_uri"),
+                   # on the ignore list: the unsafe-file check leaves it alone
+                   **({"refuse_unsafe": False} if _ignored(best, route) else {}),
+                   **{k: route[k] for k in ("category", "save_path", "client_id") if route.get(k)})
         if not res.get("ok"):
             logger.warning("video hybrid: %s grab refused for %s: %s", source, name, res.get("error"))
-            return {"ok": False, "error": res.get("error") or "the download client refused it"}
-        best = {**best, "_client_ref": res["ref"]}
+            if res.get("unsafe"):
+                # a program or shortcut in the .torrent (#2502): never pick it again
+                _blocklist_unsafe(item, best, media_type, res.get("error"))
+            return {"ok": False, "error": res.get("error") or "the download client refused it",
+                    "unsafe": bool(res.get("unsafe"))}
+        best = {**best, "_client_ref": res["ref"], "_client_id": route.get("client_id"),
+                "_routing_key": route.get("routing_key")}
     ctx = search_context(item, media_type)
     query = build_query(ctx["scope"], ctx["title"], year=ctx.get("year"),
                         season=ctx.get("season"), episode=ctx.get("episode"))
@@ -1291,6 +1422,38 @@ def stop_generation() -> int:
 
 def stop_requested(gen: int) -> bool:
     return stop_generation() != gen
+
+
+def _drain_row(media_type: str) -> Dict[str, Any]:
+    """this kind's wishlist automation row while it's on, else {}. the row
+    lives in the music database, which core/video can't read"""
+    action = 'video_process_movie_wishlist' if media_type == 'movie' else 'video_process_episode_wishlist'
+    try:
+        from database.music_database import get_database
+        row = get_database().get_system_automation_by_action(action) or {}
+    except Exception:   # noqa: BLE001 - can't tell, so nothing runs on its own
+        logger.debug("drain settings lookup failed", exc_info=True)
+        return {}
+    return row if row and row.get('enabled') else {}
+
+
+def drain_next_run(media_type: str) -> Optional[str]:
+    """when this kind's wishlist automation runs next (naive utc, as stored),
+    or None while it's off: the Requests page's "next search" (#2467)"""
+    return _drain_row(media_type).get('next_run') or None
+
+
+def drain_settings(media_type: str) -> Optional[Dict[str, Any]]:
+    """this kind's wishlist automation settings, or None while it's off (or
+    missing). an approved request searches only while it's on (#2468)"""
+    row = _drain_row(media_type)
+    if not row:
+        return None
+    try:
+        cfg = json.loads(row.get('action_config') or '{}')
+    except (TypeError, ValueError):
+        cfg = {}
+    return cfg if isinstance(cfg, dict) else {}
 
 
 def _default_max_downloads(media_type: str) -> int:
@@ -1432,6 +1595,19 @@ def auto_video_process_wishlist(
         # the engine guard is check-then-act, the claim is the atomic backstop.
         return {'status': 'skipped', 'reason': 'already_running',
                 '_manages_own_progress': True}
+    if fetch_items is _default_fetch_items:
+        # #2517: approved requests whose wish dropped off are back before the
+        # run reads the wishlist, with nobody needing to open Requests
+        try:
+            from api.video import get_video_db
+            from core.requests.video import keep_monitored
+            keep_monitored(get_video_db())
+        except Exception:  # noqa: BLE001 - the drain runs without it
+            global _REFILE_WARNED_AT
+            now = time.monotonic()
+            if now - _REFILE_WARNED_AT > 3600:
+                _REFILE_WARNED_AT = now
+                logger.warning("wishlist drain: putting approved requests back failed", exc_info=True)
     try:
         gen = stop_generation()   # "cancel all" bumps it: stop searching + grabbing
         root = target_dir(media_type)
@@ -1478,16 +1654,34 @@ def auto_video_process_wishlist(
         todo = [it for it in items if item_key(it, media_type) not in active
                 and not _season_packs.under_active_pack(it, media_type, active)]
         if media_type == "episode":
-            # Global setting, overridable per show: 'never' keeps that show on the
-            # per-episode path even when packs are on, 'prefer' reaches for a pack
-            # even when they are globally off.
-            pack_on = config.get("season_pack_first", True) is not False
-            packable = [it for it in todo   # Commissary: 'only' reaches for a pack too
-                        if _season_packs.wants_pack(_pack_preference_for(it), pack_on)]
+            # Resolve per-show override → quality profile preference → global config (#2345).
+            _profile_for_pack = None
+            try:
+                from api.video import get_video_db as _pack_db
+                from core.video.quality_profile import load_for_item as _pack_profile
+                _pdb = _pack_db()
+                _profile_for_pack = lambda row: _pack_profile(_pdb, row)  # noqa: E731
+            except Exception:  # noqa: BLE001
+                _profile_for_pack = lambda row: None  # noqa: E731
+            packable_by_min: Dict[tuple, List[Dict[str, Any]]] = {}
+            for it in todo:
+                prof = _profile_for_pack(it)
+                mode = _effective_pack_mode(it, config, prof)
+                # Commissary: 'only' reaches for a pack even if global packs are off,
+                # and delegates the hold-vs-fallback check to _season_packs.hold() below.
+                if mode in ("prefer_packs", "packs_only", "only"):
+                    min_m = _effective_pack_min_missing(config, prof)
+                    packable_by_min.setdefault((min_m, mode == "packs_only"), []).append(it)
+            packs = []
+            for (min_m, is_only), group in packable_by_min.items():
+                built = season_pack_requests(group, active, min_m)
+                if is_only:
+                    for p in built:
+                        p["_pack_only"] = True
+                packs.extend(built)
         else:
-            packable = []
-        if packable:
-            packs = season_pack_requests(packable, active, config.get("season_pack_min_missing", MIN_SEASON_PACK_EPISODES))
+            packs = []
+        if packs:
             covered = {("episode", str(p.get("show_tmdb_id")), int(s), int(e))
                        for p in packs for s, e in (p.get("_pack_members") or [])}
             todo = packs + [it for it in todo if item_key(it, media_type) not in covered]
@@ -1562,7 +1756,10 @@ def auto_video_process_wishlist(
                     if slot:
                         slots_claimed[0] += 1
                 if slot:
-                    for cand in usable[:MAX_GRAB_ATTEMPTS]:
+                    tries = 0
+                    for cand in usable:
+                        if tries >= MAX_GRAB_ATTEMPTS:
+                            break
                         # the FOLDER: anime by route_type (set by hand, an
                         # anime-marked library, or a not-yet-owned show's
                         # hint -- never the genre tag), else 4K by the item's
@@ -1575,8 +1772,14 @@ def auto_video_process_wishlist(
                             clear_source_refusal(it, media_type, cand)
                             ok = True
                             break
-                        note_source_refusal(it, media_type, cand)
                         refusal = out["error"] or refusal
+                        if out.get("unsafe"):
+                            # a fake release (#2502) is blocklisted and skipped:
+                            # it is no strike against the source, nor one of
+                            # the attempts, so the next real release is tried
+                            continue
+                        tries += 1
+                        note_source_refusal(it, media_type, cand)
                     if not ok:
                         # A refused grab is not a download — hand the slot back
                         # so a later item can still use it this run.
@@ -1679,7 +1882,7 @@ def auto_video_process_wishlist(
             # this run. Before, the pack's "Not a full-season pack" verdict was
             # stamped on every member and they were never searched on their own,
             # so a season with plenty of single-episode releases sat untouched.
-            fall_back = (it.get("_pack_rows") and not ok and not didnt_run
+            fall_back = (it.get("_pack_rows") and not it.get("_pack_only") and not ok and not didnt_run
                          and not budget_deferred and not stop_requested(gen))
             # Commissary: 'Season packs: only' waits for a pack once the season has aired
             if fall_back and _season_packs.hold(_default_db(), it):

@@ -396,8 +396,13 @@ def register_routes(bp):
         the real mark. 404 when no pack/match — the editor falls back to text."""
         from flask import Response, abort
         from core.video.overlays.assets import AssetStore
-        from core.video.overlays.logos import logo_ref
-        ref = logo_ref(field, value)
+        from core.video.overlays.logos import RATING_LOGO_PROVIDERS, logo_ref, rating_logo_ref
+        if field == "rating":
+            ref = ("rating", str(value).strip().lower())
+        elif str(field or "").lower() in RATING_LOGO_PROVIDERS:
+            ref = rating_logo_ref(field, value)
+        else:
+            ref = logo_ref(field, value)
         if not ref:
             abort(404)
         data = AssetStore.default().read_logo(ref[0], ref[1])
@@ -462,13 +467,16 @@ def register_routes(bp):
     @bp.route("/overlays/preview/filmstrip", methods=["POST"])
     def overlay_preview_filmstrip():
         """Render the (unsaved) template onto N random real titles so the editor can
-        show it holds across varying data. Body: {definition, n}."""
+        show it holds across varying data. Body: {definition, n, real}: real
+        (default on) draws only each title's own values, as apply does; off,
+        sample values fill the gaps (#2495)."""
         from . import get_video_db
         from core.video.overlays import service
         data = request.get_json(silent=True) or {}
         n = max(1, min(6, int(data.get("n") or 4)))
         try:
-            frames = service.preview_filmstrip(get_video_db(), data.get("definition") or {}, n)
+            frames = service.preview_filmstrip(get_video_db(), data.get("definition") or {}, n,
+                                               real_only=data.get("real") is not False)
         except Exception:
             logger.exception("overlay filmstrip render failed")
             return jsonify({"ok": False, "frames": [], "error": "Render failed"}), 500

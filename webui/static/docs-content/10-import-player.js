@@ -153,6 +153,8 @@ The browser auto-detects which audio formats it can play. Album art, track metad
 3. LRClib
 
 An \`[offset:]\` line in LRC lyrics is honoured, so lyrics that run early or late line up. When LRClib finds lyrics for a song in your library, SoulSync saves them as a \`.lrc\` (or \`.txt\`) beside the file, so the next play needs no lookup. It never overwrites a sidecar you already have, skips locked albums and folders it can't write to, and never changes the audio file. Turn it off in Settings, Library, Post-Processing: **Save lyrics the player finds as .lrc files beside library songs** (it's also off whenever .lrc files are turned off for downloads).
+
+**Lyrics made with Whisper.** When LRClib has nothing for a song, SoulSync can write synced lyrics from the audio itself, on your server (Settings > Library > Tags, off by default). It uses the Whisper models from Library > Subtitles. Singing over a band is harder than speech: **large-v3** hears the most words, while the turbo and distil models are quicker but drop lines. Pick the model and the language for lyrics there too. **Separate the vocals first** splits each song into vocals and music (Sample Studio's separator) and transcribes only the vocals: far more words come through over a band, at the cost of about the song's own length on a server without a graphics card. **Skip the quiet parts first** runs a speech detector before transcribing, which saves time without a graphics card but can miss singing over loud music, so it's off unless you turn it on.
 `
         },
         {
@@ -164,9 +166,106 @@ Add tracks to the queue from the Enhanced Library Manager or download results. M
 
 **Smart Radio** mode (toggle in the queue header) automatically adds similar tracks when the queue runs out, based on genre, mood, style, and artist similarity. Playback continues seamlessly.
 
+In the player (\`/player\`), every song's menu (right-click, or its ⋯) and the full-screen now playing have two more ways to keep going:
+
+- **Start radio** plays the songs that sound like this one, picked from the sonic index the background song analysis builds. A song the analysis hasn't reached yet gets its artist's songs instead, and the note says so. Started from the song that's playing, it keeps playing and the radio replaces what was queued after it.
+- **Sonic adventure** asks for a song to end on, then plays the journey: the songs between sound like the way from one to the other. If one of the two songs hasn't been analysed yet, or isn't yours to play, it says so instead.
+
 **Repeat modes**: Off → Repeat All (loop queue) → Repeat One. **Shuffle** randomizes the next track from the remaining queue.
 
 ![The queue list inside Now Playing](player-queue.jpg)
+`
+        },
+        {
+            id: 'player-levelling',
+            title: 'Volume Levelling',
+            lede: 'Every song at the same loudness, without flattening albums.',
+            body: `
+**One queue across your devices.** The music queue you play in the browser is kept on the server for your profile, the same place music apps keep theirs. Music opens with **Continue from <device>** when another device (a phone app, a car, another browser) left a queue in the last three days: it plays that queue here from the same song and spot. **Not now** hides it until that device's queue changes. Only songs you may play come back. One browser plays one thing: starting music in one tab pauses the others.
+
+While music plays in the player's full-screen now playing, it rests after 45 seconds with no mouse, key or touch: the controls fade away and the visual, the cover and the title stay, like a screen saver. Any input brings them back. With now playing open and something playing, the screen is kept awake (where the browser allows it) and lets the display sleep again once you pause or close it.
+
+The player at \`/player\` levels songs with the ReplayGain SoulSync already measures and writes on import. Set it in the player's **Settings, You, Music** (saved with your profile, so every screen and the Android app follow):
+
+- **Off**: songs play as they were mastered.
+- **Track**: every song at the same loudness.
+- **Album**: each album at the same loudness, its quiet and loud songs kept as the artist made them.
+- **Smart** (the default): album levelling while an album plays in order, song levelling on shuffle, playlists and mixes. An album run inside a playlist counts as an album.
+
+**Target loudness** is where levelled songs land (Standard is -18 LUFS, the ReplayGain reference; Loud matches streaming apps). **Pre-amp** adds or takes a little on top. **Prevent clipping** never turns a song up past the point its loudest moment would distort.
+
+A song whose file has no ReplayGain is measured in the background (one at a time, lowest priority; a scan or sync pauses it), and straight away the first time it's played. Until then it plays a little quieter rather than louder than the rest. With Write ReplayGain tags on (Settings, Library, Processing), what it measures is also written into the file as ReplayGain tags (R128 for Opus), so other players level it too; a hand-tagged file or album is never touched, and a file that already has ReplayGain keeps its own. Turn it on later and what was measured while it was off goes into the files too, without measuring again, and Write Tags adds it as well. Turn off Measure right after each download under it and new songs wait for this background check too, which follows Background work (System, Tasks), nights only if you pick that. Off, nothing is written into your files: the ReplayGain Filler or the library page's ReplayGain buttons do that when you ask, and the Filler uses what was already measured instead of running ffmpeg again.
+
+To stop the background measuring, turn off **Measure loudness in the background** (Settings, Library, Tags and artwork, Loudness). Songs that weren't measured then play a little quieter, as above.
+
+**Level video loudness** does the same for films and videos: the video Loudness maintenance job measures each file's main audio in the background, and very quiet or very loud videos play at one level.
+
+Opus files get their gain as R128 tags (RFC 7845), which Opus players read; older REPLAYGAIN tags in Opus files are still read. Subsonic apps (Symfonium, Feishin and others) get the same gains. Stats for nerds shows the level applied to what's playing. Levelling is off while casting: the TV plays the file as it is.
+`
+        },
+        {
+            id: 'player-background-work',
+            title: 'Background Work',
+            lede: 'Intros, loudness, song analysis and preview thumbnails, worked out while streams have room.',
+            body: `
+SoulSync prepares a lot in the background: it finds intros and credits, measures loudness, analyses every song and makes video preview thumbnails. All of it steps aside for people watching and listening.
+
+**Smart** (the default) watches the machine rather than waiting for nobody to be playing. A conversion running on the CPU, a player that starts buffering, low memory or a busy CPU pause the heavy work on the spot, mid-file, and it carries on where it was once there has been room for a while. A song playing or a direct play doesn't stop it, and a conversion on the GPU leaves the CPU free. A library scan or a playlist sync holds it too.
+
+The other choices: **When nobody is playing** (waits until every screen has stopped), **Nights only** (1 to 7 am) and **Always** (never steps aside, for a machine with room to spare). Pick one in player setup's **Extras** step, or Settings, System, Tasks, where **Song analysis** can also be turned off for good (a pause there only lasts until a restart).
+
+Every job takes what matters first: something someone just played, then what was added lately, then what people watch, then the rest, newest first.
+
+A file it can't reach (a NAS that's switched off) isn't counted as failed: it's looked at again on a later pass, and a run of them rests the job for ten minutes rather than racing through the library. A run of real failures rests it too, longer each time. Stopping or restarting SoulSync ends any work that was paused; a half done file starts over next time.
+
+**See it live:** admins get a **Working in the background** strip at the top of the web UI's notification pane: music, video and enrichment, each with what it is on right now, how far along, how long is left, and why it is waiting when it is. Music and video have a pause button.
+`
+        },
+        {
+            id: 'player-auto-quality',
+            title: 'Auto Quality',
+            lede: 'The right copy and the right quality for each screen and connection.',
+            body: `
+**Auto** is the default video quality. The player tells the server what it can do (its screen, the formats it plays, whether it shows HDR) and the speed it measured to the server, and the server picks:
+
+1. **A copy that plays as it is**, with no converting at all: the tallest one that fits the screen and the connection, even another library's copy of the same film. A 1080p screen that can play the 4K file plays it and scales it down itself.
+2. **Otherwise the least converting**: the smallest copy that is still big enough, converted to 1080p, 720p or 480p to suit the screen and the connection.
+
+The speed is measured with a 2 MB download from the server, at most every ten minutes, so it covers your server's upload as well as the device's download. If playback keeps stalling, Auto steps down a rung at the same spot (1080p, 720p, then 480p) and stays there for ten minutes. It converts the file that was playing rather than switching to another copy, so a copy on a sleeping drive never makes you wait half a minute.
+
+**Converting 4K**: when the only way to play something is converting a 4K file, the player asks first: convert it, play the original (when the device might manage it), or ask for a smaller copy in another movie library so next time nothing needs converting. Tick **Remember for this device** to stop being asked. Admins choose Ask first, Just convert or Never in Settings, Server, Converting. Never means never: a fixed 1080p, 720p or 480p on a 4K file is refused too.
+
+The answer holds for the whole movie: a step-down after stalling never asks again. After **Play the original**, a step-down converts it at the lower rung instead, or stops stepping when the server doesn't convert 4K. A 4K file's first step down is 1080p.
+
+Pick **Original** or a fixed quality in the player's quality menu to turn Auto off on that device.
+`
+        },
+        {
+            id: 'player-preview-thumbnails',
+            title: 'Preview Thumbnails',
+            lede: 'The pictures above the seek bar, made in the background.',
+            body: `
+A small picture every 10 seconds of a video, shown above the seek bar as you drag. Each library chooses (player setup, Extras): **Off**, **New** (videos added from now on, the default, so a full drive isn't filled by surprise), **New + played** (new ones plus anything someone watches) or **Everything**. YouTube videos have their own row.
+
+Only B-frames are skipped while decoding, so a two-hour film takes under a minute and a few MB, and the pictures are accurate to the second. HDR is tone mapped.
+
+**Where they go:** beside the video, in a folder named like the video with .trickplay on the end (the same layout Jellyfin uses, so each reads the other's). They move with the video when SoulSync renames it. A drive with less than 5% (at least 20 GB) free, or a read-only folder, sends them to SoulSync's own folder instead, which keeps to 10 GB. You can also keep them all in SoulSync's folder, or point that folder at another drive. With no room anywhere a video is skipped, said why in the notification pane, and looked at again a day later.
+
+A video that already has thumbnails (Jellyfin's, at any size) is counted done and not made again, and SoulSync only ever replaces its own 320 set: Jellyfin's other sizes in the same folder are never touched.
+`
+        },
+        {
+            id: 'player-song-analysis',
+            title: 'Song Analysis',
+            lede: 'Tempo, key, waveform and where each song really starts and ends, for the whole library.',
+            body: `
+Every song is analysed in the background (on by default; it only adds a few KB a song to the database): its tempo, musical key, a waveform, and where it really starts and ends, for smoother transitions. New songs go first and a song you play jumps the queue.
+
+A tempo or key already tagged in the file wins: on a test of 400 songs the tags agreed with the music services 98% of the time, the analysis 67% (87% allowing half and double tempo). The services' tempo comes next, and the analysis fills the rest. Both answers are kept with where each came from.
+
+**Writing tags:** a confident tempo or key can be written into a file that is missing it. By default only files added from now on are written; you can include your whole library or switch it off. A hand-tagged file or album is never touched, and a tag already there is never replaced.
+
+**Analyse now** on a song runs straight away, even while the background work is paused for a stream.
 `
         },
         {
@@ -318,6 +417,143 @@ In the player's **Settings**, under **Downloads**:
 - **Room for smaller copies**: how much disk the copies may use. When it's full, the copies used longest ago go first. A copy is made once per file and quality and shared by everyone who asks for it.
 
 Whether a profile may download at all is set per person on the player's **Users & Downloads** page.
+`
+        },
+        {
+            id: 'pconv-admin',
+            title: 'Converting and the GPU (Admin)',
+            needs: 'admin',
+            lede: 'Video a screen can\'t play is converted as it streams, on the GPU when there is one, and songs a browser can\'t play are converted once and kept. Free, no subscription.',
+            body: `
+In the player's **Settings**, under **Converting**:
+
+- **Converting with** says what the server uses right now: a GPU (NVIDIA, Intel Quick Sync, VA-API for Intel and AMD on Linux, Apple, AMD AMF, or a Raspberry Pi's encoder) or the CPU.
+- **GPU**: **Auto** uses the first GPU that passes a real test encode. Pick one to use only that one, or **Off** for the CPU.
+- **Conversions at once**: players and casts together. Past it, a screen is told the server is busy.
+- **Test GPU** finds the GPU again and runs a real 1080p clip through it: decoded, scaled and encoded on the card. Anything marked off gets another go.
+
+Only what has to change is converted. A picture a screen plays is copied, so an H.264 file with AC3 sound only has its sound converted. The picture is converted when the codec doesn't play, for 10-bit H.264 (anime encodes), when a smaller quality is picked, and when a copied picture is over the quality's bitrate (1080p 8 Mbps, 720p 4 Mbps, 480p 1.5 Mbps).
+
+On a GPU the file is decoded, scaled and encoded on the card. HDR tone mapping and drawn-in subtitles still run on the CPU, with the GPU decoding and encoding. If the GPU fails before a stream starts, that stream runs again on the CPU at once and you only see a slower start. The server tests the GPU again; one that fails is off until you press **Test GPU**, with the reason under **Fell back to the CPU** and on the stream in **Server Activity**. A file the GPU can't decode (10-bit H.264 on NVIDIA) decodes on the CPU from then on, still encoding on the GPU.
+
+**Docker**: Intel and AMD need the card passed in: \`devices: - /dev/dri:/dev/dri\` in docker-compose.yml. The image has the drivers and joins the card's group itself. NVIDIA needs the NVIDIA Container Toolkit on the host and \`runtime: nvidia\` (or the \`deploy\` GPU block); both are in the compose file, commented. On a Raspberry Pi 5 there is no hardware encoder: copies and sound-only conversions are cheap, full conversions are slow.
+
+**Songs a browser can't play**: ALAC, AIFF, WMA, APE, WavPack, DSD and the like are converted once and kept, so they play and seek like any song and start at once next time. Lossless stays lossless (FLAC, same sample rate and bit depth). An AAC .m4a, MP3, FLAC, Opus or WAV is never touched. The first play says **Getting the song ready** for a second or two, and the next songs in the queue are got ready ahead.
+
+- **Songs converted for browsers** says how many are kept and how much room they take. Pick the most it may use (5 GB to start); the songs played longest ago go first.
+- **Empty it** removes every converted song. Each is converted again the next time it plays.
+
+The copies are kept in \`player-cache/songs\` next to SoulSync's databases, never in your music folders, so a read only library is fine. Music apps and the phone app still get the file itself.
+`
+        },
+        {
+            id: 'player-live-tv',
+            needs: 'admin',
+            title: 'Live TV',
+            lede: 'Watch antenna channels from an HDHomeRun tuner or an M3U playlist with XMLTV guide data.',
+            body: `
+Open **Player → Settings → Live TV** to add a tuner or playlist:
+
+- **HDHomeRun**: click **Discover HDHomeRun on network** to find tuners on your LAN automatically, or paste the tuner's IP address. Encrypted DRM channels are hidden automatically, and HDHomeRun's free guide feed is loaded when available.
+- **M3U playlists**: paste a URL or local file path. Channel numbers, logos, groups, and \`tvg-id\` tags are imported and kept in sync when you refresh.
+- **XMLTV guides**: add any \`.xml\` or \`.xml.gz\` guide feed (URL or local file). Channels match automatically by \`tvg-id\`, or you can map them manually.
+
+**Shared tuners**: when several people watch the same channel, SoulSync relays one shared HLS stream instead of taking a second tuner. When the last viewer leaves, the tuner is released automatically.
+`
+        },
+    ]
+});
+
+registerDocsSection({
+    id: 'player-social',
+    needs: 'everyone',
+    title: 'Reactions and Send To',
+    icon: '\u{1F525}',
+    pages: [
+        {
+            id: 'psocial-react',
+            title: 'Reacting While You Watch',
+            lede: 'Tap a reaction at the moment it happens. Everyone else on the server sees it float up when they reach that moment.',
+            body: `
+Press **React** under the picture (or **R** in the web player) and pick one of 18 animated reactions: the quick six, and the rest behind **+**. Yours bursts up the screen and is kept at that moment. A burst of the same reaction is counted once.
+
+- **Other people's reactions** float up the right edge, small, with their name, as playback passes the moment they reacted. Never more than three at once, and never on a jump.
+- **The heat on the seek bar** is a ridge where people reacted. The busiest moments show their reaction above it: click or tap one to go there.
+- **Whose reactions you see**: Settings \u2192 Reactions and sharing: **Everyone's**, **Only mine** or **Off**.
+
+Reactions aren't shown during a watch party (it has its own live ones), on the guide or in trailers. The guest profile takes no part.
+
+Animated emoji: Noto Animated Emoji by Google, CC BY 4.0.
+`
+        },
+        {
+            id: 'psocial-send',
+            title: 'Send To',
+            lede: 'Send someone on this server a title, or one moment in it, with a note.',
+            body: `
+**Send** under the picture sends the moment you're at. **Send to\u2026** in any card's menu sends the whole title (films, shows, episodes, songs, albums, audiobooks, YouTube videos and podcast episodes).
+
+- Pick people, keep **From 1:02:05** or send it **From the start**, add a note (up to 280 characters) and a reaction.
+- It arrives as a notification and on their Home under **Sent to you**. Opening it shows a card with your note and **Play from 1:02:05**. They can send a reaction back.
+- When they play it through you hear about it, unless they turned **Let people know when I've watched what they sent** off.
+- Someone who can't watch it (a rating limit, a hidden library) is left out, and the sheet says so. A kid's profile sends no free text, only the title, the moment and a reaction, and up to 8 sends a day (40 for everyone else). The guest can't send or receive.
+`
+        },
+        {
+            id: 'psocial-comments',
+            title: 'Comments, Replies and Reactions',
+            lede: 'Every title page has a conversation.',
+            body: `
+Comments sit on a title's page, newest first. Each takes reactions (yours is lit; tap one to add or take it back) and replies, one level deep. The author hears about a reply or a reaction. You can delete your own; an admin can take down anyone's. The moments you kept for yourself show under the comments as time chips.
+
+The line above the comments says how many people reacted while watching, with what they reacted most.
+`
+        },
+        {
+            id: 'psocial-reviews',
+            title: 'Ratings and Reviews',
+            lede: 'Half stars on anything you play, and what you thought.',
+            body: `
+**Your rating** is half stars, from \u00bd to 5, on films, shows, seasons, episodes, albums, songs, audiobooks, podcast episodes and YouTube videos. Set it with **Rate** beside **Watchlist** on the title page (it shows your stars once you've rated, \u2605 4\u00bd; click it to change them, arrow keys move half a star, and the rating you gave again takes it back), with **Rate\u2026** in a song's, album's or card's menu, or on the small **Rate it?** card that shows in the corner when you finish something. Songs and albums share their stars with your music apps: rate an album in Symfonium and the player shows the same stars. A music app shows a half star rounded up.
+
+- Point at a bar under the score (or tap it) to read it: \u201c12 people gave 4\u2605\u201d.
+- **On your server** sits beside TMDB, IMDb and the rest: the average of everyone here who rated it. Click it to go to the reviews.
+- **Reviews on your server** is a section on the title page: the score, how the stars fall, your review on top, then everyone else's, **Newest**, **Most helpful** or **Friends first** (people you've sent something to, had something from, or watched a party with).
+- A review is your stars plus words if you like (up to 5000 characters). Tick **Has spoilers** and it stays blurred until someone taps it. Tick **Only me** and nobody else reads it (your stars still count in the server score). You can change it or delete it any time; an edit says so.
+- Reviews take reactions and replies like comments, and a **Helpful** tap from anyone but the author. You hear about replies, reactions and helpful taps, and when someone reviews something you sent them. Both are switches in Settings \u2192 Notifications.
+- **Your ratings** in the sidebar lists everything you rated, newest or by your stars, one kind at a time. Movies and TV sort by **My rating** or **Server rating** too.
+- Home has a quiet **Reviewed on your server** row with what people said lately. It isn't there when nobody reviewed anything.
+- The **Rate it?** card only shows when you played something through, once per title, never when you already rated it, and goes by itself. **Don't ask me** turns it off; Settings \u2192 Reactions and sharing turns it back on.
+- Your high ratings of songs and albums count toward your mixes and recommendations; low ones count against the artist.
+
+Only titles you can see show reviews, the same rules as comments. A kid's profile rates with stars only, unless an admin turns on words for kids. The guest reads reviews but can't rate or write. An admin can take down any shared review.
+`
+        },
+    ]
+});
+
+registerDocsSection({
+    id: 'player-people',
+    needs: 'everyone',
+    title: 'People Pages',
+    icon: '\u{1F3AD}',
+    pages: [
+        {
+            id: 'ppeople-page',
+            title: 'An Actor or Director\u2019s Page',
+            lede: 'Click anyone in a cast or crew row and their page opens, in the browser, on a phone and on a TV.',
+            body: `
+What you have of theirs shows first, then the rest fills in from TMDB.
+
+- **Up next for you**: their titles in your library you haven't finished, the ones you're part way through first.
+- **Known for**, then **Photos**: every photo TMDB has. Click one and it opens full screen; arrows (or left and right on a remote, or a swipe) go through them.
+- **In their films**: scenes they're tagged in on TMDB and the backdrops of their best-known titles you own.
+- **Filmography**: a tab per department (Acting, Directing, Writing, Production\u2026), sorted **Newest**, **Oldest**, **Most popular** or **Best rated**, and filtered to **In your library**, **Not yet**, **Movies** or **TV**. Upcoming titles say when they're coming. A title you don't own has **Request** in its menu, the same request as on its own page, with your profile's rules.
+- **Works often with**: the people on two or more of their titles in your library, each a link to their own page.
+- **Career**: born, age, birthplace, years active, how many movies and shows, their best rated work (on enough votes to mean something) and what's coming up, with links out to IMDb, Wikipedia and their socials.
+- **Follow** puts them on your video Watchlist: their new work is added as it's announced. It needs the right to download.
+
+A kid's profile only sees what its rating limit allows, photos from those titles included.
 `
         },
     ]

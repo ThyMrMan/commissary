@@ -1,17 +1,20 @@
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { createFileRoute, Link, useNavigate } from '@tanstack/react-router';
 import { useEffect, useMemo, useRef, useState } from 'react';
 
 import type { DetailEpisode, VideoFile } from '../-player.types';
 
+import { resumeFrom } from '../-engine/resume';
 import { remaining, shortDate } from '../-lib/format';
 import { backdropSet, remoteImage, stillSet, WIDE_SIZES } from '../-lib/images';
 import { episodeItems } from '../-lib/play-items';
+import { arrivalEpisode, playSearch, usePlayOnArrival } from '../-lib/play-on-arrival';
 import { backdropUrl, fraction, moreLikeThis, posterUrl, proxiedImage } from '../-lib/rails';
 import { rankVersions, resolutionLabel } from '../-lib/video';
 import {
   episodeExtraQuery,
   extrasQuery,
+  playerSettingsQuery,
   progressLookupQuery,
   requestOptionsQuery,
   requestTitle,
@@ -26,6 +29,7 @@ import { MoreButton, openContextMenu, type ContextMenuTarget } from '../-ui/cont
 import {
   DetailLayout,
   ExtrasVideos,
+  Reviews,
   Gallery,
   InfoPanel,
   Keywords,
@@ -35,10 +39,14 @@ import {
   Section,
 } from '../-ui/detail';
 import { DownloadButton } from '../-ui/download-button';
-import { Art, Badge, Hero, HScroll, PlayButton, VerdictBadge, styles as s } from '../-ui/kit';
+import { Art, Badge, Hero, HScroll, ResumePlay, VerdictBadge, styles as s } from '../-ui/kit';
 import { CrewList, mergeCrew, NetworkLink, VideoGenreLinks } from '../-ui/links';
 import { NotFound, NotPartOfProfile } from '../-ui/not-part';
 import { playItems } from '../-ui/playback/use-player';
+import { RateButton } from '../-ui/ratings/rate-sheet';
+import { ServerReviews } from '../-ui/ratings/reviews-section';
+import { ServerScore } from '../-ui/ratings/title-rating';
+import { seasonReport, titleReport } from '../-ui/report-issue';
 import { useSections } from '../-ui/sections';
 import { BackgroundTrailer, TrailerButton } from '../-ui/trailer';
 import {
@@ -54,12 +62,16 @@ import { CastRow, VersionPicker } from '../-ui/video-parts';
 import { WatchlistButton } from '../-ui/watchlist';
 
 export const Route = createFileRoute('/player/tv/$showId')({
-  validateSearch: (search: Record<string, unknown>): { season?: number; episode?: number } => {
+  validateSearch: (
+    search: Record<string, unknown>,
+  ): { season?: number; episode?: number; play?: true } => {
     const sNum = Number(search.season);
     const eNum = Number(search.episode);
     return {
       ...(Number.isInteger(sNum) && sNum >= 0 ? { season: sNum } : {}),
       ...(Number.isInteger(eNum) && eNum >= 0 ? { episode: eNum } : {}),
+      // ?play=1: the manager's Play button (#2525); with ?season= it plays that season
+      ...playSearch(search),
     };
   },
   component: ShowPage,
@@ -108,6 +120,9 @@ function EpisodeRow({
   }, [autoExpand]);
   const [reqBusy, setReqBusy] = useState(false);
   const [reqResult, setReqResult] = useState<RequestResult | null>(null);
+  const queryClient = useQueryClient();
+  // runtime on the picture only with the episode badges setting (the row below says it anyway)
+  const badges = useQuery(playerSettingsQuery()).data?.settings?.show_episode_badges ?? false;
   const epExtra = useQuery({
     ...episodeExtraQuery(showTmdbId ?? 0, seasonNumber, episode.episode_number),
     enabled: expanded && !!showTmdbId && showTmdbId > 0,
@@ -131,6 +146,8 @@ function EpisodeRow({
   const epCrew = epExtra.data?.crew ?? [];
   const epCode = `S${String(seasonNumber).padStart(2, '0')}E${String(episode.episode_number).padStart(2, '0')}`;
   const epIssueTitle = `${showTitle} · ${epCode}${episode.title ? ` — ${episode.title}` : ''}`;
+  // not owned and not aired yet: a date after today, or no date at all
+  const upcoming = !owned && (!episode.air_date || episode.air_date.slice(0, 10) > todayIso());
   const canRequestEpisode = !owned && !!showTmdbId && showTmdbId > 0 && requestMode !== 'none';
   const handleRequestEpisode = async () => {
     if (!canRequestEpisode || !showTmdbId || reqBusy) return;
@@ -145,27 +162,40 @@ function EpisodeRow({
         get: requestMode === 'download',
       });
       setReqResult(res);
+      // the server stamps every asked-for episode: read it back so a page
+      // change or another device says the same thing
+      if (res.state !== 'error')
+        void queryClient.invalidateQueries({ queryKey: ['player', 'show', showId] });
     } finally {
       setReqBusy(false);
     }
   };
+  // already asked for, by anyone: the wishlist's own word, before any click
+  const asked = owned ? null : (episode.wanted ?? null);
   const reqLabel =
-    reqResult?.state === 'got'
-      ? 'Added to wishlist'
-      : reqResult?.state === 'asked'
-        ? reqResult.already
-          ? 'Already requested'
-          : 'Requested'
-        : reqResult?.state === 'on-the-way'
-          ? 'On the way'
-          : reqResult?.state === 'owned'
-            ? 'In library'
-            : reqBusy
-              ? 'Requesting…'
-              : requestMode === 'download'
-                ? 'Get episode'
-                : 'Request episode';
+    !reqResult && asked
+      ? asked === 'requested'
+        ? 'Requested'
+        : asked === 'downloading'
+          ? 'Downloading'
+          : 'On your wishlist'
+      : reqResult?.state === 'got'
+        ? 'Added to wishlist'
+        : reqResult?.state === 'asked'
+          ? reqResult.already
+            ? 'Already requested'
+            : 'Requested'
+          : reqResult?.state === 'on-the-way'
+            ? 'On the way'
+            : reqResult?.state === 'owned'
+              ? 'In library'
+              : reqBusy
+                ? 'Requesting…'
+                : requestMode === 'download'
+                  ? 'Get episode'
+                  : 'Request episode';
   const reqDone =
+    (!reqResult && !!asked) ||
     reqResult?.state === 'got' ||
     reqResult?.state === 'asked' ||
     reqResult?.state === 'on-the-way' ||
@@ -181,7 +211,7 @@ function EpisodeRow({
     downloadType: owned ? 'episode' : null,
     downloadId: owned ? String(episode.id) : null,
     info: owned ? { type: 'episode', id: String(episode.id) } : null,
-    report: { entityType: 'episode', entityId: episode.id, title: epIssueTitle },
+    report: titleReport('episode', episode.id, epIssueTitle, files),
   });
   return (
     <div
@@ -198,6 +228,7 @@ function EpisodeRow({
       data-expanded={expanded ? 'true' : undefined}
       data-watched={episode.watched ? 'true' : undefined}
       data-missing={owned ? undefined : 'true'}
+      data-upcoming={upcoming ? 'true' : undefined}
     >
       <div
         className={s.episodeHeader}
@@ -248,9 +279,25 @@ function EpisodeRow({
               ▶
             </span>
           ) : (
-            <span className={s.episodeMissingPill}>MISSING</span>
+            // not aired yet reads differently from aired-but-missing
+            <span
+              className={s.episodeMissingPill}
+              data-state={asked || reqDone ? 'wanted' : upcoming ? 'upcoming' : 'missing'}
+            >
+              {asked === 'requested' || (!asked && reqResult?.state === 'asked')
+                ? 'REQUESTED'
+                : asked === 'downloading'
+                  ? 'DOWNLOADING'
+                  : asked || reqDone
+                    ? 'WANTED'
+                    : upcoming
+                      ? episode.air_date
+                        ? `AIRS ${shortDate(episode.air_date).toUpperCase()}`
+                        : 'NOT AIRED YET'
+                      : 'MISSING'}
+            </span>
           )}
-          {seconds ? (
+          {badges && seconds ? (
             <span className={s.episodeRuntimeBadge}>{Math.max(1, Math.round(seconds / 60))}m</span>
           ) : null}
           {done !== undefined ? (
@@ -263,10 +310,12 @@ function EpisodeRow({
           <span className={s.rowTitle}>{episode.title || `Episode ${episode.episode_number}`}</span>
           <span className={s.rowSub}>
             {[
-              shortDate(episode.air_date),
+              upcoming && episode.air_date
+                ? `Airs ${shortDate(episode.air_date)}`
+                : shortDate(episode.air_date),
               episode.rating ? `★ ${episode.rating.toFixed(1)}` : '',
               best?.resolution ? resolutionLabel(best.resolution) : '',
-              owned ? '' : 'Not in library',
+              owned || upcoming ? '' : 'Not in library',
             ]
               .filter(Boolean)
               .join(' · ')}
@@ -470,7 +519,7 @@ function EpisodeRow({
 function ShowPage() {
   const sections = useSections();
   const id = Number(Route.useParams().showId);
-  const { season: wanted, episode: targetEpisode } = Route.useSearch();
+  const { season: wanted, episode: targetEpisode, play: playNow } = Route.useSearch();
   const navigate = useNavigate({ from: '/player/tv/$showId' });
   const ok = sections.tv && Number.isFinite(id);
   const detail = useQuery({ ...showDetailQuery(id), enabled: ok, retry: false });
@@ -507,11 +556,38 @@ function ShowPage() {
     enabled: ok,
     retry: false,
   });
-  const episodeIds = (current?.episodes ?? []).map((e) => String(e.id));
+  // the up-next episode's own place too, for Resume / Start over in the hero
+  const upNext = detail.data?.next_up;
+  const upNextEpisode = upNext
+    ? seasons
+        .find((x) => x.season_number === upNext.season_number)
+        ?.episodes.find((e) => e.episode_number === upNext.episode_number && e.owned !== false)?.id
+    : undefined;
+  const episodeIds = [
+    ...new Set([
+      ...(current?.episodes ?? []).map((e) => String(e.id)),
+      ...(upNextEpisode !== undefined ? [String(upNextEpisode)] : []),
+    ]),
+  ];
   const progress = useQuery({
     ...progressLookupQuery('episode', episodeIds),
     enabled: ok && episodeIds.length > 0,
   });
+
+  // the manager's Play (#2525): a season plays its first unwatched episode,
+  // the show plays what's up next
+  const arrival =
+    detail.data && playNow ? arrivalEpisode(seasons, wanted, upNextEpisode) : undefined;
+  usePlayOnArrival(
+    playNow,
+    detail.data && arrival !== undefined
+      ? () => {
+          const queue = episodeItems(detail.data!, seasons, arrival);
+          if (queue.length) playItems(queue, 0);
+        }
+      : undefined,
+    !sections.tv || detail.isError || (!!detail.data && arrival === undefined),
+  );
 
   const filesByEpisode = useMemo(() => {
     const map = new Map<number, VideoFile[]>();
@@ -535,18 +611,15 @@ function ShowPage() {
       : firstYear;
   const next = show.next_up;
   // the episode up next (by season and number), else the first one owned
-  const upNextId = next
-    ? seasons
-        .find((x) => x.season_number === next.season_number)
-        ?.episodes.find((e) => e.episode_number === next.episode_number && e.owned !== false)?.id
-    : undefined;
+  const upNextId = upNextEpisode;
   const firstOwnedEpisode = episodeItems(show, seasons)[0]?.id;
+  const upNextAt = upNextId !== undefined ? resumeFrom(progress.data?.[String(upNextId)]) : null;
   /** play from this episode on: the rest of the show follows */
-  const playFrom = (episodeId?: number | string, fileId?: number) => {
+  const playFrom = (episodeId?: number | string, fileId?: number, from?: 'saved' | 'start') => {
     const queue = episodeItems(show, seasons, episodeId ? Number(episodeId) : undefined);
     if (!queue.length) return;
     if (fileId) queue[0] = { ...queue[0], part: String(fileId) };
-    playItems(queue);
+    playItems(queue, 0, from ? { from } : undefined);
   };
   const creators = show.crew?.filter((c) => c.job === 'Creator');
   // still airing: when the next one lands
@@ -583,13 +656,15 @@ function ShowPage() {
               {show.content_rating ? <Badge>{show.content_rating}</Badge> : null}
               {show.status ? <Badge>{ended ? 'Ended' : 'Still airing'}</Badge> : null}
             </div>
-            <Ratings d={show} />
+            <Ratings d={show} extra={<ServerScore kind="show" id={String(id)} />} />
           </>
         }
         overview={show.overview}
         actions={
           <>
-            <PlayButton
+            <ResumePlay
+              at={upNextAt}
+              what={next ? `S${next.season_number} E${next.episode_number}` : undefined}
               label={
                 next
                   ? `${next.resume ? 'Resume' : 'Play'} S${next.season_number} E${next.episode_number}`
@@ -597,12 +672,13 @@ function ShowPage() {
               }
               onPlay={
                 upNextId || firstOwnedEpisode
-                  ? () => playFrom(upNextId ?? firstOwnedEpisode)
+                  ? (from) => playFrom(upNextId ?? firstOwnedEpisode, undefined, from)
                   : undefined
               }
               why="There are no episodes on disk yet."
             />
             <WatchlistButton kind="show" id={id} />
+            <RateButton kind="show" id={String(id)} meta={{ title: show.title }} />
             <TrailerButton kind="show" id={id} />
             <MoreButton
               label={show.title}
@@ -705,6 +781,20 @@ function ShowPage() {
                     {current.episode_total ?? current.episodes.length} episodes in your library
                   </span>
                   <span className={s.seasonHeadActions}>
+                    {current.id ? (
+                      <RateButton
+                        kind="season"
+                        id={String(current.id)}
+                        small
+                        meta={{
+                          title:
+                            current.season_number === 0
+                              ? 'Specials'
+                              : `Season ${current.season_number}`,
+                          subtitle: show.title,
+                        }}
+                      />
+                    ) : null}
                     {(current.episode_owned ?? 0) > 0 ? (
                       <DownloadButton
                         type="season"
@@ -714,6 +804,17 @@ function ShowPage() {
                         small
                       />
                     ) : null}
+                    <MoreButton
+                      label={`${show.title} · ${current.season_number === 0 ? 'Specials' : `Season ${current.season_number}`}`}
+                      target={() => ({
+                        kind: 'season',
+                        page: true,
+                        id: current.id ? String(current.id) : null,
+                        title: `${show.title} · ${current.season_number === 0 ? 'Specials' : `Season ${current.season_number}`}`,
+                        href: `/player/tv/${id}?season=${current.season_number}`,
+                        report: seasonReport(id, show.title, current.season_number),
+                      })}
+                    />
                     {(current.episode_owned ?? 0) <
                     (current.episode_total ?? current.episodes.length) ? (
                       <button
@@ -764,6 +865,7 @@ function ShowPage() {
               </div>
             </Section>
             <ExtrasVideos videos={extras.data?.videos} />
+            <Reviews extras={extras.data} />
             <CastRow cast={show.cast} />
             <RelatedDiscoveryRails
               kind="show"
@@ -780,6 +882,12 @@ function ShowPage() {
               selfTmdb={tmdbId}
             />
             <Gallery gallery={extras.data?.gallery} />
+            <ServerReviews
+              kind="show"
+              id={String(id)}
+              title={show.title}
+              meta={{ title: show.title }}
+            />
             <Comments itemType="show" itemId={String(id)} title={show.title} />
           </>
         }
@@ -834,4 +942,10 @@ function ShowPage() {
       />
     </>
   );
+}
+
+/** today as yyyy-mm-dd in local time, to compare with an episode's air date */
+function todayIso(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }

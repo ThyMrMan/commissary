@@ -300,6 +300,8 @@ Your Music library folder must ultimately point to the same physical directory y
 >
 > **Result:** SoulSync writes to \`/app/Transfer\` in the container → appears at \`/mnt/media/music\` on the host → Plex sees it and adds it to your library.
 
+**The hidden staging folder.** Your media server only ever sees a finished file at its final Artist/Album path. Anything SoulSync is still working on (a torrent or usenet track being tagged, an album waiting for its last track, a whole-album upgrade) sits in \`.soulsync_atomic_staging\` inside the music library folder, so the last step is a rename on the same drive and nothing half done is ever scanned. The folder holds \`.ignore\`, \`.ndignore\` and \`.plexignore\` files so Jellyfin, Navidrome and Plex skip it even with hidden folders turned on. Leave it there: SoulSync clears what a restart left behind on its own.
+
 ## Moving the music library folder
 
 To move it (say from \`/app/Transfer\` to \`/music\`), change both halves: the volume mount in docker-compose and **Settings → Library → Folders → Music library folder**. Restart the container. Your files keep playing straight away, but the library still remembers the old locations until you run **Tools → Update File Locations** (check, then update). A library scan also catches up on its own once the old folder is gone. Only the library's records change, never the files, and a run can be undone from the same card.
@@ -354,6 +356,7 @@ If paths are correct but files still won't move into your music library folder, 
 - Ensure the music library folder is writable: \`chmod -R 755 /mnt/media/music\` (your actual host path)
 - If using multiple containers (slskd + SoulSync), both must use the **same PUID/PGID**
 - NFS/CIFS mounts may need extra permissions — test with a local folder first to isolate the issue
+- **Some files owned by root** (\`ls -ln\` shows 0 for some songs and 1000 for others, often after another container wrote them as root): SoulSync can add new albums but can't retag, move or delete those. Give the whole folder to SoulSync's user: \`sudo chown -R 1000:1000 /mnt/media/music\` (your PUID:PGID and host path). The folder check in **Settings → Library → Folders** names who SoulSync runs as, who owns the folder, and how many files inside it can't change.
 
 ## Verifying your setup
 

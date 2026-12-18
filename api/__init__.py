@@ -63,6 +63,7 @@ def create_api_blueprint():
     from .system import register_routes as reg_system
     from .search import register_routes as reg_search
     from .wishlist import register_routes as reg_wishlist
+    from .soundcloud_exact import register_routes as reg_soundcloud_exact
     from .watchlist import register_routes as reg_watchlist
     from .downloads import register_routes as reg_downloads
     from .playlists import register_routes as reg_playlists
@@ -77,6 +78,7 @@ def create_api_blueprint():
     from .request import register_routes as reg_request
     from .video_v1 import register_routes as reg_video
     from .sample import register_routes as reg_sample
+    from .links import register_routes as reg_links
     from .request import start_cleanup_thread as _start_request_cleanup
 
     # ---- rate-limit only /api/v1 routes (not the whole app) ----
@@ -87,6 +89,7 @@ def create_api_blueprint():
     reg_system(bp)
     reg_search(bp)
     reg_wishlist(bp)
+    reg_soundcloud_exact(bp)
     reg_watchlist(bp)
     reg_downloads(bp)
     reg_playlists(bp)
@@ -101,6 +104,7 @@ def create_api_blueprint():
     reg_request(bp)
     reg_video(bp)
     reg_sample(bp)
+    reg_links(bp)
 
     # Start the periodic cleanup timer for in-memory request tracking so
     # idle periods don't leave stale entries in memory. Idempotent across

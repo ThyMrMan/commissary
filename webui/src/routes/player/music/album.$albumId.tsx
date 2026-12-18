@@ -9,7 +9,8 @@ import { runtime } from '../-lib/format';
 import { libraryThumb, remoteImage } from '../-lib/images';
 import { fileQuality, ownedReleases } from '../-lib/music';
 import { albumItems, isLibTrackOwned } from '../-lib/play-items';
-import { albumQuery, artistQuery, requestMusicTrack } from '../-player.api';
+import { sharePageLink } from '../-lib/share';
+import { albumMoreQuery, albumQuery, artistQuery, requestMusicTrack } from '../-player.api';
 import { Comments } from '../-ui/comments';
 import { DownloadButton } from '../-ui/download-button';
 import { DownloadIcon, PlusIcon } from '../-ui/icons';
@@ -20,6 +21,9 @@ import m from '../-ui/music/music.module.css';
 import { TrackList } from '../-ui/music/track-list';
 import { NotFound, NotPartOfProfile } from '../-ui/not-part';
 import { getEngine, playItems } from '../-ui/playback/use-player';
+import { RateButton } from '../-ui/ratings/rate-sheet';
+import { ServerReviews } from '../-ui/ratings/reviews-section';
+import { HeroRating } from '../-ui/ratings/title-rating';
 import { useSections } from '../-ui/sections';
 
 export const Route = createFileRoute('/player/music/album/$albumId')({
@@ -73,6 +77,11 @@ function AlbumPage() {
     ...artistQuery(primaryArtistId ?? 0),
     enabled: sections.music && !!primaryArtistId && primaryArtistId > 0,
   });
+  const albumMore = useQuery({
+    ...albumMoreQuery(id),
+    enabled: sections.music && Number.isFinite(id),
+  });
+  const [shareNote, setShareNote] = useState<string | null>(null);
   const [reqState, setReqState] = useState<
     Record<string, 'sending' | 'wishlist' | 'requested' | 'owned' | 'error'>
   >({});
@@ -185,15 +194,22 @@ function AlbumPage() {
           </>
         }
         badges={
-          qualities.length ? (
-            <div className={s.badges}>
-              {qualities.slice(0, 3).map((q) => (
-                <span key={q} className={qualityBadgeClass(q)}>
-                  {q}
-                </span>
-              ))}
-            </div>
-          ) : null
+          <>
+            {qualities.length ? (
+              <div className={s.badges}>
+                {qualities.slice(0, 3).map((q) => (
+                  <span key={q} className={qualityBadgeClass(q)}>
+                    {q}
+                  </span>
+                ))}
+              </div>
+            ) : null}
+            <HeroRating
+              kind="album"
+              id={String(id)}
+              meta={{ title: a.title, subtitle: a.primary_artist?.name ?? null }}
+            />
+          </>
         }
         actions={
           <>
@@ -214,9 +230,31 @@ function AlbumPage() {
               }
               why="None of this album's tracks are on disk."
             />
+            <RateButton
+              kind="album"
+              id={String(id)}
+              meta={{ title: a.title, subtitle: a.primary_artist?.name ?? null }}
+            />
             {queue.length ? (
               <DownloadButton type="album" id={String(a.id)} title={a.title} />
             ) : null}
+            <button
+              type="button"
+              className={s.btn}
+              onClick={() => {
+                void sharePageLink({
+                  title: albumArtist ? `${a.title} · ${albumArtist}` : a.title,
+                }).then((out) => {
+                  if (out === 'copied') {
+                    setShareNote('Link copied');
+                    window.setTimeout(() => setShareNote(null), 2000);
+                  }
+                });
+              }}
+              data-nav
+            >
+              {shareNote ?? 'Share'}
+            </button>
             {queue.length ? (
               <button
                 type="button"
@@ -346,6 +384,41 @@ function AlbumPage() {
         />
       ) : null}
 
+      {(albumMore.data?.featured_on.length ?? 0) > 0 ? (
+        <CardRail
+          title="Featured on your playlists"
+          cards={(albumMore.data?.featured_on ?? []).map((pl) => ({
+            key: `feat-pl-${pl.id}`,
+            title: pl.name,
+            subtitle: `${pl.matched_tracks} ${pl.matched_tracks === 1 ? 'track' : 'tracks'}`,
+            art: libraryThumb(pl.image_url) ?? remoteImage(pl.image_url),
+            href: `/player/music/playlist/${pl.id}`,
+            shape: 'square' as const,
+          }))}
+        />
+      ) : null}
+
+      {(albumMore.data?.similar_albums.length ?? 0) > 0 ? (
+        <CardRail
+          title="You might also like"
+          cards={(albumMore.data?.similar_albums ?? []).map((sim) => ({
+            key: `sim-al-${sim.id}`,
+            title: sim.title,
+            subtitle: [sim.artist_name, sim.year].filter(Boolean).join(' · ') || undefined,
+            art: libraryThumb(sim.image_url) ?? remoteImage(sim.remote_image_url),
+            href: `/player/music/album/${sim.id}`,
+            play: { kind: 'album' as const, id: Number(sim.id) },
+            shape: 'square' as const,
+          }))}
+        />
+      ) : null}
+
+      <ServerReviews
+        kind="album"
+        id={String(id)}
+        title={a.title}
+        meta={{ title: a.title, subtitle: a.primary_artist?.name ?? null }}
+      />
       <Comments itemType="album" itemId={String(id)} title={a.title} />
     </>
   );

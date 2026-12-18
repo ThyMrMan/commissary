@@ -8,12 +8,24 @@
 import { apiClient } from '@/app/api-client';
 import { appURL } from '@/platform/url-base';
 
+import type { FourKQuestion } from '../-ui/playback/fourk-ask';
+import type { TrackAnalysis } from './automix';
 import type { EngineDeps, Playable, Quality, SavedPosition, TrackPick } from './engine';
+import type { Loudness } from './loudness';
 import type { Tracks } from './tracks';
 import type { MediaKind, PlayItem } from './types';
 
 import { progressPayload } from '../-lib/progress';
-import { getCachedTrackBlobUrl } from './crossfade';
+import { askFourK } from '../-ui/playback/fourk-ask';
+import { deviceCaps, measuredKbps, rememberedFourK } from './auto-caps';
+import { getCachedTrackBlobUrl, getCachedTrackLoudness } from './crossfade';
+import {
+  applyEqToChain,
+  buildEqChain,
+  getActiveEqProfile,
+  subscribeEq,
+  type EqAudioChain,
+} from './eq';
 
 const STORE_PREFIX = 'ss-player:';
 const PLAYABLE_TIMEOUT_MS = 90_000;
@@ -54,7 +66,10 @@ async function playable(item: PlayItem, quality: Quality, pick: TrackPick): Prom
   if (item.type === 'track') {
     const cachedBlob = getCachedTrackBlobUrl(item.id);
     if (cachedBlob) {
-      return { url: cachedBlob, duration: item.duration ?? null, via: 'cache' };
+      // its loudness came with its bytes; a song that came without asks for it
+      const loudness =
+        getCachedTrackLoudness(item.id) ?? (await trackLoudness(item.id).catch(() => null));
+      return { url: cachedBlob, duration: item.duration ?? null, via: 'cache', loudness };
     }
   }
   if (item.type === 'podcast_episode') {
@@ -65,22 +80,64 @@ async function playable(item: PlayItem, quality: Quality, pick: TrackPick): Prom
       duration: item.duration ?? null,
     };
   }
-  const res = await apiClient.get(`player/playable/${item.type}/${encodeURIComponent(item.id)}`, {
-    searchParams: {
-      ...(item.part ? { part: item.part } : {}),
-      ...(quality !== 'original' ? { q: quality } : {}),
-      ...(pick.audio ? { audio: pick.audio } : {}),
-      ...(pick.burn !== null ? { burn: pick.burn } : {}),
-      ...(pick.delay ? { delay: pick.delay } : {}),
-    },
-    throwHttpErrors: false,
-    // finding the file can mean a sleeping drive spinning up (half a minute is normal)
-    timeout: PLAYABLE_TIMEOUT_MS,
-  });
-  const body = (await res.json().catch(() => ({}))) as Partial<Playable> & {
-    success?: boolean;
-    message?: string;
+  // auto quality: what this screen can do and the speed to the server
+  // (videos only; a song plays as it is)
+  const video = item.type !== 'track' && item.type !== 'audiobook';
+  const auto: Record<string, string | number> = {};
+  if (quality === 'auto' && video) {
+    const caps = deviceCaps();
+    const kbps = await measuredKbps();
+    Object.assign(auto, caps, kbps ? { kbps } : {}, pick.cap ? { cap: pick.cap } : {});
+  }
+  // this item's own answer first (a reload mid-movie), then this device's
+  const carried = quality === 'auto' && video ? pick.confirm4k : undefined;
+  let answer: 'convert' | 'original' | null =
+    quality === 'auto' && video ? (carried ?? rememberedFourK()) : null;
+  if (answer) auto.confirm4k = answer;
+  let canConvert: boolean | undefined;
+  const ask = async (extra: Record<string, string | number>) => {
+    // after a step-down: the copy that was playing (pin), not a fresh pick
+    const pin = quality === 'auto' && video ? pick.pin : undefined;
+    const res = await apiClient.get(
+      `player/playable/${item.type}/${encodeURIComponent(pin ? pin.item : item.id)}`,
+      {
+        searchParams: {
+          ...(pin ? { part: pin.part } : item.part ? { part: item.part } : {}),
+          ...(quality !== 'original' ? { q: video ? quality : 'original' } : {}),
+          ...(pick.audio ? { audio: pick.audio } : {}),
+          ...(pick.burn !== null ? { burn: pick.burn } : {}),
+          ...(pick.delay ? { delay: pick.delay } : {}),
+          ...extra,
+        },
+        throwHttpErrors: false,
+        // finding the file can mean a sleeping drive spinning up (half a minute is normal)
+        timeout: PLAYABLE_TIMEOUT_MS,
+      },
+    );
+    return [
+      res,
+      (await res.json().catch(() => ({}))) as Partial<Playable> & {
+        success?: boolean;
+        message?: string;
+        needs_choice?: FourKQuestion;
+      },
+    ] as const;
   };
+  let [res, body] = await ask(auto);
+  if (body.needs_choice) {
+    const q = body.needs_choice;
+    canConvert = q.options.includes('convert');
+    if (carried && q.options.includes('original')) {
+      // a reload mid-movie never asks again: the server won't convert it
+      // (the admin's never), so it carries on as it was
+      answer = 'original';
+    } else {
+      // converting a 4K file: the person's word first
+      answer = await askFourK(q);
+      if (!answer) throw new Error('Not played: converting this 4K video was declined.');
+    }
+    [res, body] = await ask({ ...auto, confirm4k: answer });
+  }
   if (!res.ok || !body.success || !body.url) {
     throw new Error(body.message || "This can't be played right now.");
   }
@@ -88,7 +145,17 @@ async function playable(item: PlayItem, quality: Quality, pick: TrackPick): Prom
     ...body,
     url: tagScreen(appURL(body.url)),
     fallback_url: body.fallback_url ? tagScreen(appURL(body.fallback_url)) : undefined,
+    ...(answer ? { fourK: { answer, ...(canConvert !== undefined ? { canConvert } : {}) } } : {}),
   } as Playable;
+}
+
+/** one song's loudness (for a song played from the pre-cache) */
+async function trackLoudness(id: string): Promise<Loudness | null> {
+  if (!/^\d+$/.test(id)) return null;
+  const body = await apiClient
+    .get('player/loudness', { searchParams: { ids: id }, timeout: 5_000 })
+    .json<{ tracks?: Record<string, Loudness | null> }>();
+  return body.tracks?.[id] ?? null;
 }
 
 async function progress(item: PlayItem): Promise<SavedPosition | null> {
@@ -106,7 +173,17 @@ async function tracks(item: PlayItem): Promise<Tracks> {
       timeout: 90_000,
     })
     .json<Partial<Tracks>>();
-  return { audio: body.audio ?? [], subtitles: body.subtitles ?? [] };
+  return {
+    audio: body.audio ?? [],
+    subtitles: body.subtitles ?? [],
+    // the file's own chapters, each with its picture once the server made it
+    chapters: (body.chapters ?? []).map((c) => ({
+      ...c,
+      thumb: c.thumb ? appURL(c.thumb) : null,
+    })),
+    // the skip markers (intro, credits, recap) the server picked
+    markers: body.markers ?? [],
+  };
 }
 
 async function subtitle(item: PlayItem, id: string): Promise<string> {
@@ -117,6 +194,13 @@ async function subtitle(item: PlayItem, id: string): Promise<string> {
       timeout: 600_000,
     })
     .text();
+}
+
+async function saveSubtitleDelay(item: PlayItem, id: string, ms: number): Promise<void> {
+  await apiClient.put(`player/subtitle-delay/${item.type}/${encodeURIComponent(item.id)}`, {
+    searchParams: { sub: id, ...(item.part ? { part: item.part } : {}) },
+    json: { delay_ms: ms },
+  });
 }
 
 /** where a converted stream (copied video) really starts if asked for ``t`` */
@@ -161,7 +245,10 @@ function save(item: PlayItem, position: number, duration: number | null, finishe
       body: JSON.stringify({ item_type: item.type, item_id: item.id, meta }),
       keepalive: true,
       credentials: 'same-origin',
-    }).catch(() => undefined);
+    })
+      // saved as finished: now "rate it?" can ask (the server checks it was)
+      .then((res) => res.ok && announceFinished(item, []))
+      .catch(() => undefined);
     return;
   }
   const payload = progressPayload(item.type, item.id, position, duration, meta);
@@ -193,41 +280,88 @@ const store = {
 };
 
 /**
- * past full volume: the element's sound through a web audio gain. made the
- * first time it's needed (a person turning it up, so the audio context may
- * start) and kept, since an element can be wired to only one.
+ * the elements' web audio. one context for the page (a browser allows only
+ * a few), and per element: source -> level (volume levelling) -> gain
+ * (volume past full) -> speakers, with an analyser on the side (what the
+ * music visuals read). made once per element, the first time something
+ * needs it: an element can be wired to only one.
  */
 interface Graph {
   ctx: AudioContext;
+  level: GainNode;
+  eq: EqAudioChain;
   gain: GainNode;
   analyser: AnalyserNode;
 }
 const graphs = new WeakMap<HTMLMediaElement, Graph>();
+const activeGraphs = new Set<Graph>();
+let eqSubscribed = false;
+let sharedCtx: AudioContext | null = null;
+
+function ensureEqSubscription() {
+  if (eqSubscribed) return;
+  eqSubscribed = true;
+  subscribeEq(() => {
+    const profile = getActiveEqProfile();
+    for (const g of activeGraphs) {
+      try {
+        applyEqToChain(g.eq, g.ctx, profile, false);
+      } catch {
+        /* context closed */
+      }
+    }
+  });
+}
+
+/** levelling ramps: a change while playing glides over this time constant (s) */
+const LEVEL_RAMP = 0.12;
+
+function context(): AudioContext | null {
+  if (sharedCtx) return sharedCtx;
+  if (typeof AudioContext === 'undefined') return null;
+  try {
+    sharedCtx = new AudioContext();
+    return sharedCtx;
+  } catch {
+    return null;
+  }
+}
 
 /**
- * an element's web audio: source, gain (volume past full), and an analyser
- * on the side (what the music visuals read). made once per element, the
- * first time something needs it: an element can be wired to only one.
- * made from a click (turning it up, opening the music view), so the audio
- * context is allowed to start.
+ * may an element be wired now? once wired its sound goes only through the
+ * context, and a context the browser won't start plays nothing. so not
+ * before the page has had a click (autoplay rules), unless it's running.
  */
+function mayWire(ctx: AudioContext): boolean {
+  if (ctx.state === 'running') return true;
+  const ua = (navigator as Navigator & { userActivation?: { hasBeenActive: boolean } })
+    .userActivation;
+  return ua ? ua.hasBeenActive : true;
+}
+
 function graph(el: HTMLMediaElement): Graph | null {
   const have = graphs.get(el);
   if (have) {
     if (have.ctx.state === 'suspended') void have.ctx.resume();
     return have;
   }
-  if (typeof AudioContext === 'undefined') return null;
+  const ctx = context();
+  if (!ctx || !mayWire(ctx)) return null;
   try {
-    const ctx = new AudioContext();
+    const level = ctx.createGain();
+    const eq = buildEqChain(ctx);
+    applyEqToChain(eq, ctx, getActiveEqProfile(), true);
     const gain = ctx.createGain();
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 2048;
     analyser.smoothingTimeConstant = 0.6;
-    ctx.createMediaElementSource(el).connect(gain).connect(ctx.destination);
+    ctx.createMediaElementSource(el).connect(level).connect(eq.input);
+    eq.output.connect(gain).connect(ctx.destination);
     gain.connect(analyser);
-    const made = { ctx, gain, analyser };
+    const made = { ctx, level, eq, gain, analyser };
     graphs.set(el, made);
+    activeGraphs.add(made);
+    ensureEqSubscription();
     if (ctx.state === 'suspended') void ctx.resume();
     // a context the browser held back plays nothing: start it on the next play
     el.addEventListener('play', () => {
@@ -243,6 +377,58 @@ function boost(el: HTMLMediaElement, gain: number) {
   if (gain <= 1 && !graphs.has(el)) return;
   const g = graph(el);
   if (g) g.gain.gain.value = gain;
+}
+
+/** set a gain: at once (nothing is playing through it yet), or a glide */
+function setGain(node: GainNode, ctx: AudioContext, value: number, instant: boolean) {
+  const p = node.gain;
+  const now = ctx.currentTime;
+  p.cancelScheduledValues(now);
+  if (instant || ctx.state !== 'running') {
+    p.setValueAtTime(value, now);
+  } else {
+    p.setValueAtTime(p.value, now);
+    p.setTargetAtTime(value, now, LEVEL_RAMP);
+  }
+}
+
+/**
+ * volume levelling on an element, through web audio. false when it can't
+ * be (no web audio yet): the engine levels with the element's own volume
+ * then, which can turn down but never up.
+ */
+function level(el: HTMLMediaElement, linear: number, instant: boolean): boolean {
+  if (linear === 1 && !graphs.has(el)) return false;
+  const g = graph(el);
+  if (!g) return false;
+  setGain(g.level, g.ctx, linear, instant);
+  return true;
+}
+
+/**
+ * a crossfade's outgoing copy, levelled like the song it continues. wired
+ * for the fade only: the returned function lets it go
+ */
+function levelDetached(el: HTMLMediaElement, linear: number): (() => void) | null {
+  if (linear <= 1) return null; // turning down: the element's own volume does it
+  const ctx = context();
+  if (!ctx || ctx.state !== 'running') return null;
+  try {
+    const source = ctx.createMediaElementSource(el);
+    const gain = ctx.createGain();
+    gain.gain.value = linear;
+    source.connect(gain).connect(ctx.destination);
+    return () => {
+      try {
+        source.disconnect();
+        gain.disconnect();
+      } catch {
+        /* already gone */
+      }
+    };
+  } catch {
+    return null;
+  }
 }
 
 function analyser(el: HTMLMediaElement): AnalyserNode | null {
@@ -264,6 +450,7 @@ async function listened(item: PlayItem, duration: number | null): Promise<number
           album: item.parentTitle ?? '',
         },
         duration_ms: duration ? Math.round(duration * 1000) : 0,
+        ...(item.playlistId ? { context: { type: 'playlist', id: item.playlistId } } : {}),
       },
     })
     .json<{ play_id?: number | null }>();
@@ -274,6 +461,46 @@ function counted(playId: number) {
   void apiClient.post('library/log-play/eligible', { json: { play_id: playId } }).catch(() => {});
 }
 
+/** the "rate it?" question (-ui/ratings/rate-prompt.tsx) listens for this */
+export const FINISHED_EVENT = 'soulsync-player-finished';
+
+function announceFinished(item: PlayItem, queue: readonly PlayItem[]) {
+  window.dispatchEvent(new CustomEvent(FINISHED_EVENT, { detail: { item, queue } }));
+}
+
+/** a song played to its end: its album may just have been listened through */
+function ended(item: PlayItem, queue: readonly PlayItem[]) {
+  if (item.type === 'track') announceFinished(item, queue);
+}
+
+/** batch-fetch waveform, BPM, Camelot key, and Smart Fade cues for upcoming tracks */
+async function trackAnalysisBatch(ids: readonly string[]): Promise<Record<string, TrackAnalysis>> {
+  const clean = ids.filter((id) => /^\d+$/.test(id)).slice(0, 50);
+  if (!clean.length) return {};
+  const body = await apiClient
+    .get('analysis/tracks', { searchParams: { ids: clean.join(',') }, timeout: 8_000 })
+    .json<{ tracks?: Record<string, TrackAnalysis> }>();
+  return body.tracks ?? {};
+}
+
+/** reorder a music queue for smooth DJ flow (sonic embedding + Camelot + BPM) */
+async function flowOrder(trackIds: readonly string[], seedId: string): Promise<string[] | null> {
+  const nums = trackIds.filter((id) => /^\d+$/.test(id)).map((id) => Number(id));
+  if (nums.length < 3) return null;
+  const body = await apiClient
+    .post('analysis/automix/flow', {
+      json: { track_ids: nums, seed_track_id: /^\d+$/.test(seedId) ? Number(seedId) : nums[0] },
+      timeout: 12_000,
+    })
+    .json<{ success?: boolean; track_ids?: number[] }>();
+  if (!body.success || !Array.isArray(body.track_ids)) return null;
+  return body.track_ids.map((n) => String(n));
+}
+
+function audioContext(): AudioContext | null {
+  return sharedCtx && sharedCtx.state === 'running' ? sharedCtx : null;
+}
+
 export function browserDeps(): EngineDeps {
   return {
     createMedia,
@@ -281,10 +508,17 @@ export function browserDeps(): EngineDeps {
     progress,
     transcodeStart,
     boost,
+    level,
+    levelDetached,
     analyser,
+    audioContext,
+    trackAnalysisBatch,
+    flowOrder,
     tracks,
     subtitle,
+    saveSubtitleDelay,
     save,
+    ended,
     watched,
     listened,
     counted,

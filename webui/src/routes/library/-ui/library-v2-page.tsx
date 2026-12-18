@@ -1,5 +1,11 @@
 import { Tooltip } from '@base-ui/react/tooltip';
-import { useMutation, useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query';
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type UseQueryResult,
+} from '@tanstack/react-query';
 import {
   getRouteApi,
   useRouter,
@@ -13,6 +19,7 @@ import {
   type ReactNode,
   createContext,
   Fragment,
+  useCallback,
   useContext,
   useEffect,
   useLayoutEffect,
@@ -74,6 +81,7 @@ import {
   deleteLibraryV2Entity,
   deleteLibraryV2Files,
   editTrackFileTag,
+  toggleTrackFileTagLock,
   enrichLibraryV2Entity,
   fetchLibraryV2AlbumHistory,
   fetchLibraryV2ArtistDeletePreview,
@@ -89,6 +97,7 @@ import {
   fillLibraryV2TagGaps,
   fetchLibraryV2TrackHistory,
   fetchLibraryV2TrackLyrics,
+  generateLibraryV2TrackLyrics,
   fetchLibraryV2TrackVersions,
   LIBRARY_V2_ALBUM_TYPES,
   LIBRARY_V2_QUERY_KEY,
@@ -102,8 +111,8 @@ import {
   libraryV2ArtistAliasesQueryOptions,
   libraryV2ArtistMatchStatusQueryOptions,
   libraryV2ArtistQueryOptions,
-  libraryV2AlbumsQueryOptions,
-  libraryV2ArtistsQueryOptions,
+  libraryV2AlbumsListQueryOptions,
+  libraryV2ArtistsListQueryOptions,
   libraryV2EnabledQueryOptions,
   libraryV2ImportStatusQueryOptions,
   libraryV2MirrorStatusQueryOptions,
@@ -132,6 +141,7 @@ import {
   setLibraryV2PrimaryTrackFile,
   setLibraryV2QualityProfile,
   startLibraryV2AlbumReplayGain,
+  unwantLibraryV2AlbumMissing,
   startLibraryV2Enhance,
   startLibraryV2Import,
   startLibraryV2ScopedSearch,
@@ -139,6 +149,7 @@ import {
   startLibraryV2UpgradeScan,
   unlinkLibraryV2ArtistAlias,
   unlinkLibraryV2Duplicate,
+  getLibraryV2OverrideWriteJob,
   updateLibraryV2MetadataOverrides,
   updateLibraryV2ArtistSettings,
   updateLibraryV2UiPreferences,
@@ -156,10 +167,11 @@ import { albumQueueRows, artistQueueRows, playlistTrack, queueableRows } from '.
 import { copiesNote, releaseLeads, withoutShadowEntries } from '../-library-v2.releases';
 import { getServiceUrl } from '../-library-v2.service-links';
 import {
+  fetchLibraryShuffle,
   fetchSongsToPlay,
   type LibrarySearch,
   type LibrarySong,
-  librarySongsQueryOptions,
+  librarySongsListQueryOptions,
   PLAY_ALL_LIMIT,
   readSongsResponse,
   shuffled,
@@ -219,6 +231,7 @@ import { AppearsOnSection } from '../../artist-detail/-ui/appears-on-section';
 import { ArtistVideosSection } from '../../artist-detail/-ui/artist-videos-section';
 import { ConcertsSection } from '../../artist-detail/-ui/concerts-section';
 import { DiscographyModal } from '../../artist-detail/-ui/discography-modal';
+import { NewsSection } from '../../artist-detail/-ui/news-section';
 import { ReassignModal } from '../../artist-detail/-ui/reassign-modal';
 import { ReidentifyModal } from '../../artist-detail/-ui/reidentify-modal';
 import { SimilarArtistsSection } from '../../artist-detail/-ui/similar-artists-section';
@@ -255,6 +268,7 @@ import {
   historyTree,
   summarizeRecentHistory,
 } from './history-groups';
+import { HolidayFlag } from './holiday-flag';
 import { InteractiveSearchModal } from './interactive-search';
 import { ArtistBulkBar, SelectBox, useArtistSelection, type ArtistSelection } from './library-bulk';
 import bulkStyles from './library-bulk.module.css';
@@ -302,6 +316,7 @@ import {
 import styles from './library-v2-page.module.css';
 import { LineIcon } from './line-icon';
 import { WatchlistIcon, WishlistIcon } from './list-icons';
+import { flattenUnique, LoadMore, useKeepRowInPlace, windowRange } from './load-more';
 import { MediaServerRecognitionBadges } from './media-server-badges';
 import { AlbumUpgradeButton } from './owned-album-upgrade';
 import { useArtistBack } from './owned-artist-back';
@@ -326,6 +341,7 @@ import { AlbumReorganizeModal, ArtistRenamePreviewModal } from './reorganize-mod
 import { RetagModal } from './retag-modal';
 import { ReviewLockButton, lockedPresence, useLockedIds } from './review-lock';
 import { StatusNotice } from './status-notice';
+import { StrayTracksModal } from './stray-tracks-modal';
 import { LibraryToolDialog } from './tool-dialog';
 import { UnmatchedReviewModal } from './unmatched-review-modal';
 import { releaseLibraryFileTagValues, UseFileTagsModal } from './use-file-tags-modal';
@@ -874,6 +890,7 @@ export function MonitorToggle({
   discNumber,
   title,
   prominent = false,
+  owned = false,
 }: {
   entity: 'artists' | 'albums' | 'tracks';
   id: number | null;
@@ -883,6 +900,8 @@ export function MonitorToggle({
   discNumber?: number;
   title?: string;
   prominent?: boolean;
+  /** #2551: the track has its file. kept, not waiting on the Wishlist */
+  owned?: boolean;
 }) {
   const mutation = useMonitorMutation();
   const canWish = useLibraryV2CanWish();
@@ -892,13 +911,21 @@ export function MonitorToggle({
   const canWrite = entity === 'artists' ? canWatch : canWish;
   if (entity === 'artists' && !canWatch) return null;
   const nextMonitored = !monitored;
+  // #2551: a song you have isn't waiting on the Wishlist. the heart says it's
+  // kept (got again if the file goes, upgraded if its profile wants better)
+  const kept = entity === 'tracks' && owned && monitored;
   return (
     <span className={styles.monitorControl} onClick={(e) => e.stopPropagation()}>
       <button
         type="button"
-        className={`${styles.monitorBtn} ${monitored ? styles.monitorOn : ''} ${prominent ? styles.monitorProminent : ''}`}
+        className={`${styles.monitorBtn} ${monitored ? styles.monitorOn : ''} ${kept ? styles.monitorKept : ''} ${prominent ? styles.monitorProminent : ''}`}
+        data-kept={kept ? '' : undefined}
         aria-pressed={monitored}
-        aria-label={listToggleLabel(entity, monitored, mutation.isPending)}
+        aria-label={
+          kept && !mutation.isPending
+            ? 'Stop keeping this song'
+            : listToggleLabel(entity, monitored, mutation.isPending)
+        }
         title={
           mutation.isError
             ? `Could not update your ${entity === 'artists' ? 'Watchlist' : 'Wishlist'}. Click to try again`
@@ -906,11 +933,13 @@ export function MonitorToggle({
               ? 'On your Watchlist. Click to remove this artist (files and wishlisted tracks stay as they are)'
               : entity === 'artists'
                 ? 'Add this artist to your Watchlist'
-                : // the wishlist also drives quality upgrades, so an owned file on it
-                  // keeps getting upgraded to its quality profile
-                  monitored
-                  ? 'On your Wishlist. SoulSync keeps upgrading it to its quality profile. Click to remove it'
-                  : 'Add to your Wishlist. SoulSync gets it and keeps upgrading it to its quality profile'
+                : kept
+                  ? "Kept. You have this song, so it isn't on your Wishlist. SoulSync gets it again if the file goes missing, and upgrades it only if its quality profile allows upgrades. Click to stop keeping it"
+                  : monitored && entity === 'albums'
+                    ? 'On your Wishlist. SoulSync gets the songs it is missing. Click to remove it'
+                    : monitored
+                      ? 'On your Wishlist. Click to remove it'
+                      : 'Add to your Wishlist. SoulSync gets it, then keeps it'
         }
         data-requires-write=""
         disabled={mutation.isPending || !canWrite}
@@ -2620,6 +2649,11 @@ export function ArtistSettingsModal({
               onPreviewRetag={onPreviewRetag}
             />
             <ArtistSettingsIdentity artist={artist} watchlist={watchlist} />
+            {canWrite ? (
+              <div className={styles.metadataEditGrid}>
+                <HolidayFlag entity="artist" id={artist.id} />
+              </div>
+            ) : null}
             <AudiobookRouteSetting name={artist.name} />
           </aside>
         </div>
@@ -3041,6 +3075,86 @@ function ReadOnlyFields({
   );
 }
 
+function pollOverrideWriteJob(jobId: string) {
+  window.showToast?.('Writing metadata changes to audio files in the background...', 'info');
+  let attempts = 0;
+  const maxAttempts = 60;
+  const timer = window.setInterval(() => {
+    attempts += 1;
+    void getLibraryV2OverrideWriteJob(jobId)
+      .then((job) => {
+        if (job.status === 'completed') {
+          window.clearInterval(timer);
+          const count = job.applied_files ?? 0;
+          window.showToast?.(
+            `Updated ${count} file${count === 1 ? '' : 's'}. Undo anytime from Retag.`,
+            'success',
+          );
+        } else if (job.status === 'failed') {
+          window.clearInterval(timer);
+          window.showToast?.(job.error || 'Could not write metadata to audio files.', 'error');
+        } else if (attempts >= maxAttempts) {
+          window.clearInterval(timer);
+        }
+      })
+      .catch(() => {
+        if (attempts >= maxAttempts) window.clearInterval(timer);
+      });
+  }, 1000);
+}
+
+function OverrideWriteOptions({
+  idPrefix,
+  writeToFiles,
+  autoLock,
+  disabled,
+  onWriteToFiles,
+  onAutoLock,
+}: {
+  idPrefix: string;
+  writeToFiles: boolean;
+  autoLock: boolean;
+  disabled: boolean;
+  onWriteToFiles: (next: boolean) => void;
+  onAutoLock: (next: boolean) => void;
+}) {
+  return (
+    <div className={styles.overrideWriteOptions}>
+      <label htmlFor={`${idPrefix}-write-to-files`} className={styles.overrideWriteCheck}>
+        <input
+          id={`${idPrefix}-write-to-files`}
+          type="checkbox"
+          checked={writeToFiles}
+          disabled={disabled}
+          onChange={(e) => {
+            const next = e.target.checked;
+            onWriteToFiles(next);
+            if (!next) onAutoLock(false);
+          }}
+        />
+        <span>Also write changes to audio files</span>
+      </label>
+      {writeToFiles ? (
+        <>
+          <label htmlFor={`${idPrefix}-auto-lock`} className={styles.overrideWriteCheck}>
+            <input
+              id={`${idPrefix}-auto-lock`}
+              type="checkbox"
+              checked={autoLock}
+              disabled={disabled}
+              onChange={(e) => onAutoLock(e.target.checked)}
+            />
+            <span>Lock edited fields against automatic re-tagging</span>
+          </label>
+          <p className={styles.overrideWriteHint}>
+            Writes run in the background and can be undone in one click from Retag.
+          </p>
+        </>
+      ) : null}
+    </div>
+  );
+}
+
 /** Save or clear user overrides on one row, then refresh the page. */
 function useOverrideSave(
   kind: LibraryV2MetadataEntity,
@@ -3050,12 +3164,22 @@ function useOverrideSave(
   const queryClient = useQueryClient();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [writeToFiles, setWriteToFiles] = useState(false);
+  const [autoLock, setAutoLock] = useState(false);
   async function save(values: Record<string, unknown>, clear: string[] = []) {
     if (!id) return;
     setBusy(true);
     setError(null);
     try {
-      await updateLibraryV2MetadataOverrides(kind, id, values, clear);
+      const opts =
+        writeToFiles && Object.keys(values).length > 0
+          ? {
+              writeToFiles: true,
+              autoLock,
+              onWriteJob: (jobId: string) => pollOverrideWriteJob(jobId),
+            }
+          : undefined;
+      await updateLibraryV2MetadataOverrides(kind, id, values, clear, opts);
       await queryClient.invalidateQueries({ queryKey: LIBRARY_V2_QUERY_KEY });
       onSaved();
     } catch (caught) {
@@ -3063,7 +3187,7 @@ function useOverrideSave(
       setBusy(false);
     }
   }
-  return { busy, error, save };
+  return { busy, error, save, writeToFiles, setWriteToFiles, autoLock, setAutoLock };
 }
 
 /** A labelled text field of the metadata edit forms. */
@@ -3129,7 +3253,8 @@ function AlbumMetadataForm({
   album: EditableAlbumMetadata;
   onSaved: () => void;
 }) {
-  const { busy, error, save } = useOverrideSave('release_group', album.id, onSaved);
+  const { busy, error, save, writeToFiles, setWriteToFiles, autoLock, setAutoLock } =
+    useOverrideSave('release_group', album.id, onSaved);
   const [title, setTitle] = useState(album.title);
   const [year, setYear] = useState(album.year === null ? '' : String(album.year));
   const [releaseDate, setReleaseDate] = useState(album.release_date ?? '');
@@ -3249,6 +3374,14 @@ function AlbumMetadataForm({
         disabled={busy}
         onChange={setMood}
       />
+      <OverrideWriteOptions
+        idPrefix="lib2-album"
+        writeToFiles={writeToFiles}
+        autoLock={autoLock}
+        disabled={busy}
+        onWriteToFiles={setWriteToFiles}
+        onAutoLock={setAutoLock}
+      />
       {error ? (
         <div className={styles.searchError} role="alert">
           {error}
@@ -3280,6 +3413,7 @@ function AlbumMetadataForm({
           {busy ? 'Saving…' : 'Save'}
         </button>
       </div>
+      <HolidayFlag entity="album" id={album.id} disabled={busy} />
     </div>
   );
 }
@@ -3391,6 +3525,7 @@ export function AlbumOverflowMenu({
   const [showReorganize, setShowReorganize] = useState(false);
   const [showReassign, setShowReassign] = useState(false);
   const [showVersions, setShowVersions] = useState(false);
+  const [showStrays, setShowStrays] = useState(false);
   const [showArtPicker, setShowArtPicker] = useState(false);
   const [showDetails, setShowDetails] = useState(false);
   const [showDelete, setShowDelete] = useState(false);
@@ -3411,6 +3546,29 @@ export function AlbumOverflowMenu({
       window.showToast?.(mutationErrorMessage(error, 'ReplayGain analysis failed'), 'error');
     },
   });
+
+  async function stopWantingMissing() {
+    const ok = window.showConfirmDialog
+      ? await window.showConfirmDialog({
+          title: 'Stop wanting the missing songs',
+          message: `The songs of ${album.title || 'this album'} you don't have come off your Wishlist and stay off: scans, new releases and the Watchlist leave them alone. Your files and the artist's Watchlist don't change. The album's heart wants them again.`,
+          confirmText: 'Stop wanting them',
+        })
+      : false;
+    if (!ok) return;
+    try {
+      const n = await unwantLibraryV2AlbumMissing(album.id);
+      await queryClient.invalidateQueries({ queryKey: LIBRARY_V2_QUERY_KEY });
+      window.showToast?.(
+        n
+          ? `${n} song${n === 1 ? '' : 's'} no longer wanted.`
+          : 'Nothing on this album was wanted.',
+        'success',
+      );
+    } catch (error) {
+      window.showToast?.(mutationErrorMessage(error, "Couldn't change what's wanted"), 'error');
+    }
+  }
 
   const menuRef = useRef<HTMLDivElement>(null);
   const menuPlace = useFloatingMenuPosition(wrapRef, menuRef, open, () => setOpen(false));
@@ -3578,6 +3736,36 @@ export function AlbumOverflowMenu({
                   Other versions…
                 </button>
               ) : null}
+              {/* leftovers from earlier matches beside the release's own tracks */}
+              {canWrite ? (
+                <button
+                  type="button"
+                  className={styles.overflowMenuItem}
+                  title="Remove songs this album holds that its release doesn't, left from earlier matches"
+                  onClick={() => {
+                    if (!canWrite) return;
+                    setShowStrays(true);
+                    setOpen(false);
+                  }}
+                >
+                  Clean up the tracklist…
+                </button>
+              ) : null}
+              {/* #2594: keep only the songs you like */}
+              {canWrite ? (
+                <button
+                  type="button"
+                  className={styles.overflowMenuItem}
+                  title="Take the songs you don't have off your Wishlist, and keep them off. The album's heart wants them again"
+                  onClick={() => {
+                    if (!canWrite) return;
+                    setOpen(false);
+                    void stopWantingMissing();
+                  }}
+                >
+                  Stop wanting the missing songs…
+                </button>
+              ) : null}
               {canWrite ? (
                 <button
                   type="button"
@@ -3741,6 +3929,16 @@ export function AlbumOverflowMenu({
           onMerged={onMerged}
         />
       ) : null}
+      {showStrays ? (
+        <StrayTracksModal
+          albumId={album.id}
+          albumTitle={album.title}
+          onClose={() => setShowStrays(false)}
+          onRemoved={() => {
+            void queryClient.invalidateQueries({ queryKey: LIBRARY_V2_QUERY_KEY });
+          }}
+        />
+      ) : null}
       {showArtPicker ? (
         <AlbumArtPickerModal
           albumId={album.id}
@@ -3774,7 +3972,8 @@ function EditArtistModal({
   artist: LibraryV2ArtistDetail;
   onClose: () => void;
 }) {
-  const { busy, error, save } = useOverrideSave('artist', artist.id, onClose);
+  const { busy, error, save, writeToFiles, setWriteToFiles, autoLock, setAutoLock } =
+    useOverrideSave('artist', artist.id, onClose);
   const [name, setName] = useState(artist.name);
   const [genres, setGenres] = useState(artist.genres.join(', '));
   const [summary, setSummary] = useState(artist.summary ?? '');
@@ -3852,6 +4051,14 @@ function EditArtistModal({
         value={label}
         disabled={busy}
         onChange={setLabel}
+      />
+      <OverrideWriteOptions
+        idPrefix="lib2-artist"
+        writeToFiles={writeToFiles}
+        autoLock={autoLock}
+        disabled={busy}
+        onWriteToFiles={setWriteToFiles}
+        onAutoLock={setAutoLock}
       />
       {error ? <div className={styles.searchError}>{error}</div> : null}
       <div className={styles.modalActions}>
@@ -4278,6 +4485,7 @@ export function ManageTracksDuplicatesTab({ artistId }: { artistId: number }) {
                       entity="tracks"
                       id={p.single.track_id}
                       monitored={p.single.monitored}
+                      owned={Boolean(p.single.file)}
                     />
                   </td>
                   <td className={styles.qualityText}>
@@ -4290,6 +4498,7 @@ export function ManageTracksDuplicatesTab({ artistId }: { artistId: number }) {
                       entity="tracks"
                       id={p.album.track_id}
                       monitored={p.album.monitored}
+                      owned={Boolean(p.album.file)}
                     />
                   </td>
                   <td className={styles.trackActions}>
@@ -5197,6 +5406,10 @@ function UnmatchedImportsBanner() {
   );
 }
 
+/** #2548: the server's list page; a page that arrives as you scroll fades in
+ *  from its own first card instead of waiting out the whole stagger */
+const LIST_PAGE_SIZE = 75;
+
 /** #2108: the grids' card sizes; base is what their css picks on a desktop */
 const ARTIST_CARD_SIZES: CardSizeRange = { min: 130, max: 360, base: 200 };
 const ALBUM_CARD_SIZES: CardSizeRange = { min: 110, max: 320, base: 160 };
@@ -5243,11 +5456,11 @@ function ArtistIndexView() {
   // view can actually render it, not derived from the preference server-side
   // — so toggling the column is part of the query key and refetches, instead
   // of rendering "—" from an already-cached total_size_bytes: 0 payload.
-  const artistsQuery = useQuery(
-    libraryV2ArtistsQueryOptions({
+  // #2548: no page numbers, the next page loads as the list nears its end
+  const artistsQuery = useInfiniteQuery(
+    libraryV2ArtistsListQueryOptions({
       q: search.q,
       sort: search.sort,
-      page: search.page,
       monitored: search.monitored,
       includeSize: isTableView && Boolean(artistTableColumns.size),
       letter: search.letter,
@@ -5264,9 +5477,12 @@ function ArtistIndexView() {
     }),
   );
 
-  const artists = artistsQuery.data?.artists ?? [];
+  const artists = useMemo(
+    () => flattenUnique(artistsQuery.data?.pages, (p) => p.artists, (a) => a.id),
+    [artistsQuery.data],
+  );
   // #2109: pick several artists, run one action on them all. shift-click
-  // ranges follow the page's order
+  // ranges follow the list's order
   const pageOrder = useMemo(() => artists.map((a) => a.id), [artists]);
   const selection = useArtistSelection(pageOrder);
   // #2108: each grid keeps its own card size, through a trip to the table
@@ -5283,10 +5499,19 @@ function ArtistIndexView() {
   }, [profileId, search]);
   // ...and the trip to an artist and back lands where you were
   const scrollAnchor = useIndexScrollMemory(
-    JSON.stringify([search.view, search.sort, search.dir, search.page, search.q]),
+    JSON.stringify([search.view, search.sort, search.dir, search.q]),
     !artistsQuery.isLoading && artists.length > 0,
   );
-  const pagination = artistsQuery.data?.pagination;
+  const pagination = artistsQuery.data?.pages[0]?.pagination;
+  // a later page or a refresh failing keeps the list; only nothing to show is an error
+  const listFailed = artistsQuery.isError && !artistsQuery.data;
+  // a window with no rows but more pages either side is still loading them
+  const morePages = artistsQuery.hasNextPage || artistsQuery.hasPreviousPage;
+  const artistRange = windowRange(
+    artistsQuery.data?.pageParams[0] as number | undefined,
+    pagination?.limit ?? LIST_PAGE_SIZE,
+    artists.length,
+  );
   const hasActiveArtistFilters =
     Boolean(search.q.trim()) ||
     search.monitored !== 'all' ||
@@ -5302,7 +5527,8 @@ function ArtistIndexView() {
     Boolean(search.credit);
   const hasNoArtistResults =
     !artistsQuery.isLoading &&
-    !artistsQuery.isError &&
+    !listFailed &&
+    !morePages &&
     artists.length === 0 &&
     (hasActiveArtistFilters || (pagination?.total_count ?? 0) > 0);
   // iss29-C03: a FAILED fetch is not an empty library. `retry: 1` means that
@@ -5315,7 +5541,8 @@ function ArtistIndexView() {
   // the end, is "no artists match", not "import your library"
   const isEmpty =
     !artistsQuery.isLoading &&
-    !artistsQuery.isError &&
+    !listFailed &&
+    !morePages &&
     artists.length === 0 &&
     !hasActiveArtistFilters &&
     (pagination?.total_count ?? 0) === 0;
@@ -5332,8 +5559,12 @@ function ArtistIndexView() {
     window.showLibraryDownloadsSection?.();
   }, []);
 
+  // #2548: a page dropped or added above the screen never moves what you see
+  const pageRef = useRef<HTMLDivElement>(null);
+  useKeepRowInPlace(pageRef, '[data-artist-id], tbody tr', artistsQuery.data?.pageParams[0]);
+
   return (
-    <div className={styles.page}>
+    <div className={styles.page} ref={pageRef}>
       <header className={`${styles.header} library-header`}>
         <div>
           <h1 className={styles.title}>Library</h1>
@@ -5438,9 +5669,20 @@ function ArtistIndexView() {
 
       <SongMatchesStrip />
 
+      {/* #2548: the window's top dropped off as you scrolled; this brings it back */}
+      {listFailed ? null : (
+        <LoadMore
+          query={artistsQuery}
+          direction="previous"
+          total={pagination?.total_count ?? artists.length}
+          noun="artists"
+          className={styles.pagination}
+        />
+      )}
+
       {artistsQuery.isLoading ? (
         <div className={styles.loading}>Loading…</div>
-      ) : artistsQuery.isError ? (
+      ) : listFailed ? (
         // iss29-C03: say the list could not be loaded. Anything else here is a
         // statement about the user's library derived from a failed request.
         <div className={styles.emptyState}>
@@ -5458,7 +5700,7 @@ function ArtistIndexView() {
           <p>
             {hasActiveArtistFilters
               ? 'Try a different name or reset the filters.'
-              : 'There are no artists on this page.'}
+              : 'There are no artists to show.'}
           </p>
           <SongMatchesNote />
           <button
@@ -5486,7 +5728,7 @@ function ArtistIndexView() {
               });
             }}
           >
-            {hasActiveArtistFilters ? 'Reset filters' : 'Back to first page'}
+            {hasActiveArtistFilters ? 'Reset filters' : 'Start over'}
           </button>
           <LibrarySearchFallback noun="artists" />
         </div>
@@ -5510,11 +5752,15 @@ function ArtistIndexView() {
         </ShowMissingProvider>
       )}
 
-      <PageNav
-        pagination={pagination}
-        id="library-pagination"
-        onStep={(step) => void navigate({ search: (p) => ({ ...p, page: p.page + step }) })}
-      />
+      {listFailed ? null : (
+        <LoadMore
+          query={artistsQuery}
+          {...artistRange}
+          total={pagination?.total_count ?? artists.length}
+          noun="artists"
+          className={styles.pagination}
+        />
+      )}
     </div>
   );
 }
@@ -5542,28 +5788,58 @@ function AlbumIndexView() {
     search.q,
     (value) => void navigate({ search: (prev) => ({ ...prev, q: value, page: 1 }), replace: true }),
   );
-  const albumsQuery = useQuery(
-    libraryV2AlbumsQueryOptions({
+  // #2548: no page numbers, the next page loads as the list nears its end
+  const albumsQuery = useInfiniteQuery(
+    libraryV2AlbumsListQueryOptions({
       q: search.q,
       albumSort: search.albumSort,
-      page: search.page,
       monitored: search.monitored,
       letter: search.letter,
       source: search.source,
       review: search.review,
+      holiday: search.holiday,
     }),
   );
-  const albums = albumsQuery.data?.albums ?? [];
-  const pagination = albumsQuery.data?.pagination;
+  const albums = useMemo(
+    () => flattenUnique(albumsQuery.data?.pages, (p) => p.albums, (a) => a.id),
+    [albumsQuery.data],
+  );
+  const pagination = albumsQuery.data?.pages[0]?.pagination;
+  const listFailed = albumsQuery.isError && !albumsQuery.data;
+  const morePages = albumsQuery.hasNextPage || albumsQuery.hasPreviousPage;
+  const albumRange = windowRange(
+    albumsQuery.data?.pageParams[0] as number | undefined,
+    pagination?.limit ?? LIST_PAGE_SIZE,
+    albums.length,
+  );
+  // the trip to an album and back lands where you were, as artists do
+  const scrollAnchor = useIndexScrollMemory(
+    JSON.stringify([
+      'albums',
+      search.albumSort,
+      search.q,
+      search.monitored,
+      search.letter,
+      search.source,
+      search.review,
+      search.holiday,
+    ]),
+    !albumsQuery.isLoading && albums.length > 0,
+  );
   const filtered =
     Boolean(search.q.trim()) ||
     search.monitored !== 'all' ||
     search.letter !== 'all' ||
     Boolean(search.source) ||
-    Boolean(search.review);
+    Boolean(search.review) ||
+    Boolean(search.holiday);
+
+  // #2548: a page dropped or added above the screen never moves what you see
+  const pageRef = useRef<HTMLDivElement>(null);
+  useKeepRowInPlace(pageRef, '[data-album-id]', albumsQuery.data?.pageParams[0]);
 
   return (
-    <div className={styles.page}>
+    <div className={styles.page} ref={pageRef}>
       <header className={`${styles.header} library-header`}>
         <div>
           <h1 className={styles.title}>Library</h1>
@@ -5618,11 +5894,23 @@ function AlbumIndexView() {
 
       <LibraryAlphabetBar />
 
+      <div ref={scrollAnchor} aria-hidden="true" />
+
       <SongMatchesStrip />
+
+      {listFailed ? null : (
+        <LoadMore
+          query={albumsQuery}
+          direction="previous"
+          total={pagination?.total_count ?? albums.length}
+          noun="albums"
+          className={styles.pagination}
+        />
+      )}
 
       {albumsQuery.isLoading ? (
         <div className={styles.loading}>Loading albums…</div>
-      ) : albumsQuery.isError ? (
+      ) : listFailed ? (
         <div className={styles.emptyState}>
           <h2>Could not load your albums</h2>
           <p>{mutationErrorMessage(albumsQuery.error, 'The album list failed to load.')}</p>
@@ -5630,7 +5918,7 @@ function AlbumIndexView() {
             Try again
           </button>
         </div>
-      ) : albums.length === 0 ? (
+      ) : albums.length === 0 && morePages ? null : albums.length === 0 ? (
         <div className={styles.emptyState}>
           <h2>{filtered ? 'No albums match this view' : 'No albums yet'}</h2>
           <SongMatchesNote />
@@ -5645,7 +5933,7 @@ function AlbumIndexView() {
           {albums.map((album, index) => (
             <AlbumListCard
               key={album.id}
-              index={index}
+              index={index % LIST_PAGE_SIZE}
               album={album}
               onOpen={() => void navigate({ search: (p) => ({ ...p, album: album.id }) })}
               onOpenArtist={openArtist}
@@ -5654,10 +5942,15 @@ function AlbumIndexView() {
         </div>
       )}
 
-      <PageNav
-        pagination={pagination}
-        onStep={(step) => void navigate({ search: (p) => ({ ...p, page: p.page + step }) })}
-      />
+      {listFailed ? null : (
+        <LoadMore
+          query={albumsQuery}
+          {...albumRange}
+          total={pagination?.total_count ?? albums.length}
+          noun="albums"
+          className={styles.pagination}
+        />
+      )}
     </div>
   );
 }
@@ -5741,29 +6034,80 @@ function AlbumListCard({
   );
 }
 
-/** ← Page n of m → under a paged list; nothing for a single page. */
+/** the page numbers to draw: the first, the last, two either side of the
+ *  current one, and null for a gap ("1 … 6 7 8 9 10 … 42") */
+export function pageWindow(page: number, total: number, around = 2): (number | null)[] {
+  const keep = new Set<number>([1, total]);
+  for (let p = page - around; p <= page + around; p += 1) if (p >= 1 && p <= total) keep.add(p);
+  const sorted = [...keep].sort((a, b) => a - b);
+  const out: (number | null)[] = [];
+  sorted.forEach((p, i) => {
+    const prev = sorted[i - 1];
+    if (prev !== undefined && p - prev === 2) out.push(prev + 1);
+    else if (prev !== undefined && p - prev > 2) out.push(null);
+    out.push(p);
+  });
+  return out;
+}
+
+/** ← 1 … 6 7 [8] 9 10 … 42 → under a paged list; nothing for a single page. */
 function PageNav({
   pagination,
   id,
   onStep,
+  onGo,
 }: {
   pagination: LibraryV2Pagination | null | undefined;
   id?: string;
   onStep: (step: 1 | -1) => void;
+  /** jump to a page; without it only the arrows show */
+  onGo?: (page: number) => void;
 }) {
   if (!pagination || pagination.total_pages <= 1) return null;
+  const { page, total_pages: total } = pagination;
   return (
-    <div className={styles.pagination} id={id}>
-      <button type="button" disabled={!pagination.has_prev} onClick={() => onStep(-1)}>
+    <nav className={styles.pagination} id={id} aria-label="Pages">
+      <button
+        type="button"
+        disabled={!pagination.has_prev}
+        onClick={() => onStep(-1)}
+        aria-label="Previous page"
+      >
         ←
       </button>
-      <span>
-        Page {pagination.page} of {pagination.total_pages}
-      </span>
-      <button type="button" disabled={!pagination.has_next} onClick={() => onStep(1)}>
+      {onGo ? (
+        pageWindow(page, total).map((p, i) =>
+          p === null ? (
+            <span key={`gap-${i}`} className={styles.pageGap} aria-hidden="true">
+              …
+            </span>
+          ) : (
+            <button
+              key={p}
+              type="button"
+              className={p === page ? styles.pageCurrent : undefined}
+              aria-current={p === page ? 'page' : undefined}
+              aria-label={`Page ${p}`}
+              onClick={() => p !== page && onGo(p)}
+            >
+              {p}
+            </button>
+          ),
+        )
+      ) : (
+        <span>
+          Page {page} of {total}
+        </span>
+      )}
+      <button
+        type="button"
+        disabled={!pagination.has_next}
+        onClick={() => onStep(1)}
+        aria-label="Next page"
+      >
         →
       </button>
-    </div>
+    </nav>
   );
 }
 
@@ -5832,28 +6176,57 @@ function SongIndexView() {
     (value) => void navigate({ search: (prev) => ({ ...prev, q: value, page: 1 }) }),
   );
   const asked = songSearch(search);
-  const songsQuery = useQuery(librarySongsQueryOptions(profileId, asked));
-  const pagination = songsQuery.data?.pagination;
-  let songs: LibrarySong[] = [];
-  let failed = songsQuery.isError;
-  try {
-    songs = readSongsResponse(songsQuery.data).songs;
-  } catch {
-    failed = true;
-  }
+  // #2548: no page numbers, the next page loads as the list nears its end
+  const songsQuery = useInfiniteQuery(librarySongsListQueryOptions(profileId, asked));
+  const pagination = songsQuery.data?.pages[0]?.pagination;
+  // the last filter's list, shown while this one loads: its first page only,
+  // never an old window, and nothing more is asked for under it
+  const placeholder = songsQuery.isPlaceholderData;
+  const { songs, unreadable } = useMemo(() => {
+    const pages = songsQuery.data?.pages ?? [];
+    try {
+      return {
+        songs: flattenUnique(
+          placeholder ? pages.slice(0, 1) : pages,
+          (p) => readSongsResponse(p).songs,
+          (s) => s.id,
+        ),
+        unreadable: false,
+      };
+    } catch {
+      return { songs: [] as LibrarySong[], unreadable: true };
+    }
+  }, [songsQuery.data, placeholder]);
+  const failed = (songsQuery.isError && !songsQuery.data) || unreadable;
+  const morePages = !placeholder && (songsQuery.hasNextPage || songsQuery.hasPreviousPage);
+  const songRange = windowRange(
+    songsQuery.data?.pageParams[0] as number | undefined,
+    pagination?.limit ?? LIST_PAGE_SIZE,
+    songs.length,
+  );
+  // the trip to a song's album and back lands where you were
+  const songScroll = useIndexScrollMemory(
+    JSON.stringify(['songs', asked]),
+    !songsQuery.isPending && songs.length > 0,
+  );
   const q = search.q.trim();
   const filtered =
     Boolean(q) || search.dupes || Boolean(search.quality) || (search.letter || 'all') !== 'all';
   const setSongs = (patch: Partial<Pick<LibraryV2Search, 'songSort' | 'dupes' | 'quality'>>) =>
     void navigate({ search: (p) => ({ ...p, ...patch, page: 1 }) });
 
-  /** Play all / Shuffle: the first PLAY_ALL_LIMIT songs of what's shown. */
+  /** Play all: the first PLAY_ALL_LIMIT songs of what's shown, in order.
+   *  Shuffle: with nothing filtered, songs from the whole library at random;
+   *  filtered, the first PLAY_ALL_LIMIT matches shuffled. */
   const [queueing, setQueueing] = useState(false);
   const playSongs = async (shuffle: boolean) => {
     if (queueing) return;
     setQueueing(true);
     try {
-      const list = (await fetchSongsToPlay(asked)).filter((s) => s.file_path);
+      const whole = shuffle && !filtered;
+      const list = (await (whole ? fetchLibraryShuffle() : fetchSongsToPlay(asked))).filter(
+        (s) => s.file_path,
+      );
       if (!list.length) {
         window.showToast?.('Nothing here to play', 'info');
         return;
@@ -5862,7 +6235,7 @@ function SongIndexView() {
         (shuffle ? shuffled(list) : list).map(songQueueTrack),
         q ? `Songs matching "${q}"` : 'Your songs',
       );
-      if ((pagination?.total_count ?? 0) > PLAY_ALL_LIMIT || pagination?.total_capped) {
+      if (!whole && ((pagination?.total_count ?? 0) > PLAY_ALL_LIMIT || pagination?.total_capped)) {
         window.showToast?.(`Playing the first ${PLAY_ALL_LIMIT} songs`, 'info');
       }
     } catch {
@@ -5893,8 +6266,12 @@ function SongIndexView() {
     },
   ] as const;
 
+  // #2548: a page dropped or added above the screen never moves what you see
+  const pageRef = useRef<HTMLDivElement>(null);
+  useKeepRowInPlace(pageRef, '[data-song-id]', songsQuery.data?.pageParams[0]);
+
   return (
-    <div className={styles.page}>
+    <div className={styles.page} ref={pageRef}>
       <header className={`${styles.header} library-header`}>
         <div>
           <h1 className={styles.title}>Library</h1>
@@ -5960,7 +6337,11 @@ function SongIndexView() {
           <button
             type="button"
             disabled={queueing || songs.length === 0}
-            title={`Shuffle these songs (up to ${PLAY_ALL_LIMIT})`}
+            title={
+              filtered
+                ? `Shuffle these songs (up to ${PLAY_ALL_LIMIT})`
+                : `Shuffle ${PLAY_ALL_LIMIT} songs from your whole library`
+            }
             onClick={() => void playSongs(true)}
           >
             Shuffle
@@ -5969,6 +6350,18 @@ function SongIndexView() {
       </div>
 
       <LibraryAlphabetBar />
+
+      <div ref={songScroll} aria-hidden="true" />
+
+      {failed || placeholder ? null : (
+        <LoadMore
+          query={songsQuery}
+          direction="previous"
+          total={pagination?.total_count ?? songs.length}
+          noun="songs"
+          className={styles.pagination}
+        />
+      )}
 
       {songsQuery.isPending ? (
         <LibrarySongSkeleton />
@@ -5980,7 +6373,7 @@ function SongIndexView() {
             Try again
           </button>
         </div>
-      ) : songs.length === 0 ? (
+      ) : songs.length === 0 && morePages ? null : songs.length === 0 ? (
         <div className={styles.emptyState}>
           <h2>{filtered ? 'No songs match this view' : 'No songs yet'}</h2>
           <LibrarySearchFallback noun="songs" />
@@ -5992,14 +6385,22 @@ function SongIndexView() {
           query={q}
           context={q ? `Songs matching "${q}"` : 'Your songs'}
           stale={songsQuery.isPlaceholderData}
+          search={search}
+          totalCount={pagination?.total_count ?? songs.length}
           onChanged={() => void songsQuery.refetch()}
         />
       )}
 
-      <PageNav
-        pagination={pagination}
-        onStep={(step) => void navigate({ search: (p) => ({ ...p, page: p.page + step }) })}
-      />
+      {failed || placeholder ? null : (
+        <LoadMore
+          query={songsQuery}
+          {...songRange}
+          total={pagination?.total_count ?? songs.length}
+          noun="songs"
+          capped={pagination?.total_capped === true}
+          className={styles.pagination}
+        />
+      )}
     </div>
   );
 }
@@ -6341,6 +6742,7 @@ function WantedIndexView() {
       <PageNav
         pagination={pagination}
         onStep={(step) => void navigate({ search: (p) => ({ ...p, page: p.page + step }) })}
+        onGo={(to) => void navigate({ search: (p) => ({ ...p, page: to }) })}
       />
     </div>
   );
@@ -6456,7 +6858,7 @@ function ArtistCards({
       {artists.map((artist, index) => (
         <ArtistCard
           key={artist.id}
-          index={index}
+          index={index % LIST_PAGE_SIZE}
           artist={artist}
           upgradable={upgradable.get(artist.id)}
           selection={selection}
@@ -6571,7 +6973,7 @@ function ArtistTable({
               <th className={styles.colSelect}>
                 <SelectBox
                   checked={artists.length > 0 && artists.every((a) => selection.selected.has(a.id))}
-                  label="Select every artist on this page"
+                  label="Select every artist shown"
                   onToggle={() =>
                     selection.setMany(
                       artists.map((a) => a.id),
@@ -6666,11 +7068,205 @@ const RELEASE_KIND_LABELS: Record<string, string> = {
   compilation: 'Compilation',
 };
 
+interface AlbumTagHealthData {
+  success: boolean;
+  album_id: number;
+  score: number;
+  grade: string;
+  badge: string;
+  missing: string[];
+  open_findings: string[];
+}
+
+export function AlbumTagHealthBadge({
+  albumId,
+  canTag,
+  pollIntervalMs = 1000,
+}: {
+  albumId: number;
+  canTag: boolean;
+  pollIntervalMs?: number;
+}) {
+  const [health, setHealth] = useState<AlbumTagHealthData | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [pendingApply, setPendingApply] = useState<{ changed: number; total: number } | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const aliveRef = useRef(true);
+  const pollTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      if (pollTimerRef.current !== null) {
+        window.clearInterval(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const loadHealth = useCallback(async () => {
+    try {
+      const resp = await fetch(`/api/library/v2/albums/${albumId}/tag-health`);
+      if (!resp.ok) return;
+      const data = (await resp.json()) as AlbumTagHealthData;
+      if (aliveRef.current && data?.success) setHealth(data);
+    } catch {
+      // Non-fatal if endpoint unavailable.
+    }
+  }, [albumId]);
+
+  useEffect(() => {
+    setPendingApply(null);
+    setNotice(null);
+    void loadHealth();
+  }, [loadHealth]);
+
+  async function previewAlbumPerfect() {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const resp = await fetch('/api/library/v2/make-it-perfect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: 'album', entity_id: albumId, dry_run: true, limit: 200 }),
+      });
+      const data = (await resp.json()) as {
+        success?: boolean;
+        total_tracks?: number;
+        previews?: Array<{ changes?: Array<{ changed: boolean }> }>;
+        error?: string;
+      };
+      if (!resp.ok || !data.success) {
+        setNotice(data.error || 'Preview failed');
+        return;
+      }
+      const changed = (data.previews ?? []).filter((p) => p.changes?.some((c) => c.changed)).length;
+      if (changed === 0) {
+        setNotice('Tags already match');
+        setPendingApply(null);
+      } else {
+        setPendingApply({ changed, total: data.total_tracks ?? changed });
+      }
+    } catch {
+      setNotice('Preview failed');
+    } finally {
+      if (aliveRef.current) setBusy(false);
+    }
+  }
+
+  async function applyAlbumPerfect() {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const resp = await fetch('/api/library/v2/make-it-perfect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: 'album', entity_id: albumId, dry_run: false }),
+      });
+      const data = (await resp.json()) as { success?: boolean; run_id?: string; error?: string };
+      if (!resp.ok || !data.success || !data.run_id) {
+        setNotice(data.error || 'Could not start Make it perfect');
+        setBusy(false);
+        return;
+      }
+      setPendingApply(null);
+      setNotice('Running...');
+      const runId = data.run_id;
+      if (pollTimerRef.current !== null) window.clearInterval(pollTimerRef.current);
+      const timer = window.setInterval(
+        () => {
+          void (async () => {
+            try {
+              const st = await fetch(
+                `/api/library/v2/make-it-perfect/runs/${encodeURIComponent(runId)}`,
+              );
+              if (!st.ok) return;
+              const stData = (await st.json()) as {
+                success?: boolean;
+                run?: { status: string; updated_files: number; error?: string | null };
+              };
+              const run = stData?.run;
+              if (!run) return;
+              if (run.status === 'completed') {
+                window.clearInterval(timer);
+                pollTimerRef.current = null;
+                if (aliveRef.current) {
+                  setBusy(false);
+                  setNotice(`Updated ${run.updated_files} files (undo in Retag)`);
+                  void loadHealth();
+                }
+              } else if (run.status === 'stopped') {
+                window.clearInterval(timer);
+                pollTimerRef.current = null;
+                if (aliveRef.current) {
+                  setBusy(false);
+                  setNotice(`Stopped (${run.updated_files} files updated)`);
+                  void loadHealth();
+                }
+              } else if (run.status === 'failed') {
+                window.clearInterval(timer);
+                pollTimerRef.current = null;
+                if (aliveRef.current) {
+                  setBusy(false);
+                  setNotice(run.error || 'Make it perfect failed');
+                }
+              }
+            } catch {
+              // Retry on next tick.
+            }
+          })();
+        },
+        Math.max(10, pollIntervalMs),
+      );
+      pollTimerRef.current = timer;
+    } catch {
+      setNotice('Could not start Make it perfect');
+      setBusy(false);
+    }
+  }
+
+  if (!health) return null;
+
+  const missingTip =
+    health.missing.length > 0 ? `Missing: ${health.missing.join(', ')}` : 'All checks passing';
+
+  return (
+    <span className={styles.detailLabel} title={missingTip}>
+      <span>
+        Tag health: {health.score} ({health.grade})
+      </span>
+      {canTag && health.score < 100 && !pendingApply ? (
+        <button
+          type="button"
+          className={`${styles.btnGhost} ${styles.fileTagLockBtn}`}
+          disabled={busy}
+          onClick={() => void previewAlbumPerfect()}
+        >
+          {busy ? 'Working...' : 'Make it perfect'}
+        </button>
+      ) : null}
+      {canTag && pendingApply ? (
+        <button
+          type="button"
+          className={`${styles.btnPrimary} ${styles.fileTagLockBtn}`}
+          disabled={busy}
+          onClick={() => void applyAlbumPerfect()}
+        >
+          Apply to {pendingApply.changed} track{pendingApply.changed === 1 ? '' : 's'}
+        </button>
+      ) : null}
+      {notice ? <span className={styles.fileTagChipInline}>{notice}</span> : null}
+    </span>
+  );
+}
+
 function AlbumDetailView({ albumId }: { albumId: number }) {
   const navigate = useNavigate();
   const canWish = useLibraryV2CanWish();
   const canSearch = useLibraryV2CanSearch();
   const canGrab = useLibraryV2CanGrab();
+  const canTag = useLibraryV2CanTag();
   const previousArtist = Route.useSearch().artist;
   const openTrackArtist = useOpenTrackArtist();
   const lockedIds = useLockedIds();
@@ -6837,6 +7433,9 @@ function AlbumDetailView({ albumId }: { albumId: number }) {
                     {formatFileSize(album.total_size_bytes)}
                   </span>
                 ) : null}
+                {album.tracks_present > 0 ? (
+                  <AlbumTagHealthBadge albumId={album.id} canTag={canTag} />
+                ) : null}
               </div>
               {album.genres.length > 0 ? (
                 <p className={styles.genres}>{album.genres.join(', ')}</p>
@@ -6985,12 +7584,48 @@ export function shouldAutoFetchDiscography(params: {
  *  PROFILE_SECTIONS); a profile may change those without admin rights. */
 const PROFILE_SECTIONS = new Set(['artist_toolbar', 'artist_page']);
 
+/** The toolbar buttons that only show now and then, and when. */
+const TOOLBAR_BUTTON_NOTES: Partial<Record<ArtistToolbarButton, string>> = {
+  enhance_quality: 'when files can be upgraded',
+  review_lock: 'for admins, or once locked',
+  rename_hint: 'when files would move',
+};
+
+/** what a section is, under its name in View Settings */
+const SECTION_HINTS: Partial<Record<LibraryViewSection, string>> = {
+  your_plays: 'Your plays of this artist, month by month',
+  most_played: 'Their songs you play most',
+};
+
 /** View Settings' artist page part, kept per profile: which toolbar buttons
- *  show, which header an artist opens with, what My Library shows below the
- *  releases and whether tracks offer Add to playlist. Each pick saves at once. */
+ *  show, which header an artist opens with, which sections My Library and
+ *  Discovery show and whether tracks offer Add to playlist. Each pick saves
+ *  at once. */
 function ArtistPageOptions({ prefs }: { prefs: LibraryV2UiPreferences | undefined }) {
   const mutation = useUiPreferencesMutation();
   const addToPlaylist = prefs?.artist_page?.add_to_playlist !== false;
+  const sectionGroup = (
+    view: 'library_sections' | 'discovery_sections',
+    title: string,
+    hint: string,
+  ) => (
+    <SettingsGroup title={title} hint={hint}>
+      <div className={ls.rows} role="group" aria-label={`${title} sections`}>
+        {Object.entries(LIBRARY_VIEW_SECTIONS).map(([key, label]) => {
+          const checked = prefs?.artist_page?.[view]?.[key as LibraryViewSection] !== false;
+          return (
+            <SwitchRow
+              key={key}
+              label={label}
+              sub={SECTION_HINTS[key as LibraryViewSection]}
+              checked={checked}
+              onChange={() => mutation.mutate({ artist_page: { [view]: { [key]: !checked } } })}
+            />
+          );
+        })}
+      </div>
+    </SettingsGroup>
+  );
   const headerChoice = (key: 'header' | 'header_elsewhere', label: string) => {
     const current = prefs?.artist_page?.[key] ?? 'rich';
     return (
@@ -7027,12 +7662,13 @@ function ArtistPageOptions({ prefs }: { prefs: LibraryV2UiPreferences | undefine
         <div className={ls.toolbar}>
           {Object.entries(ARTIST_TOOLBAR_BUTTONS).map(([key, label]) => {
             const checked = prefs?.artist_toolbar?.[key as ArtistToolbarButton] !== false;
+            const note = TOOLBAR_BUTTON_NOTES[key as ArtistToolbarButton];
             return (
               <ChipCheck
                 key={key}
                 label={label}
-                note={key === 'enhance_quality' ? 'when files can be upgraded' : undefined}
-                title={key === 'enhance_quality' ? 'Shown when files can be upgraded' : undefined}
+                note={note}
+                title={note ? `Shown ${note}` : undefined}
                 checked={checked}
                 onChange={() => mutation.mutate({ artist_toolbar: { [key]: !checked } })}
               />
@@ -7050,40 +7686,21 @@ function ArtistPageOptions({ prefs }: { prefs: LibraryV2UiPreferences | undefine
         </div>
       </SettingsGroup>
       <div className={ls.cols2}>
-        <SettingsGroup
-          title="My Library"
-          hint="What an artist's My Library view shows below its releases. Discovery shows them all."
-        >
-          <div className={ls.rows}>
-            {Object.entries(LIBRARY_VIEW_SECTIONS).map(([key, label]) => {
-              const checked =
-                prefs?.artist_page?.library_sections?.[key as LibraryViewSection] !== false;
-              return (
-                <SwitchRow
-                  key={key}
-                  label={label}
-                  checked={checked}
-                  onChange={() =>
-                    mutation.mutate({ artist_page: { library_sections: { [key]: !checked } } })
-                  }
-                />
-              );
-            })}
-          </div>
-        </SettingsGroup>
-        <SettingsGroup
-          title="Track actions"
-          hint="The buttons next to search in the track table's Actions column."
-        >
-          <div className={ls.rows}>
-            <SwitchRow
-              label="Add to playlist"
-              checked={addToPlaylist}
-              onChange={() => mutation.mutate({ artist_page: { add_to_playlist: !addToPlaylist } })}
-            />
-          </div>
-        </SettingsGroup>
+        {sectionGroup('library_sections', 'My Library', "What an artist's My Library view shows.")}
+        {sectionGroup('discovery_sections', 'Discovery', 'What the Discovery view shows.')}
       </div>
+      <SettingsGroup
+        title="Track actions"
+        hint="The buttons next to search in the track table's Actions column."
+      >
+        <div className={ls.rows}>
+          <SwitchRow
+            label="Add to playlist"
+            checked={addToPlaylist}
+            onChange={() => mutation.mutate({ artist_page: { add_to_playlist: !addToPlaylist } })}
+          />
+        </div>
+      </SettingsGroup>
     </>
   );
 }
@@ -8913,6 +9530,7 @@ function ProviderArtistView({
               artistName={artistName}
               mbid={String(info?.musicbrainz_id || (source === 'musicbrainz' ? providerId : ''))}
             />
+            <NewsSection artistName={artistName} />
           </>
         )}
       </div>
@@ -9175,11 +9793,11 @@ function ArtistDetailView({ artistId }: { artistId: number }) {
   const artist = artistQuery.data;
   const back = useArtistBack(artist?.name);
   const openArtist = useOpenArtist();
-  // My Library shows what View Settings leaves on, Discovery all of it. A
-  // section waits for the preferences, it was loaded and then taken away
+  // each view shows what View Settings leaves on for it. A section waits for
+  // the preferences, it was loaded and then taken away
+  const sectionsKey = releasesMode === 'all' ? 'discovery_sections' : 'library_sections';
   const showSection = (key: LibraryViewSection) =>
-    releasesMode === 'all' ||
-    (!viewPrefs.isPending && viewPrefs.data?.artist_page?.library_sections?.[key] !== false);
+    !viewPrefs.isPending && viewPrefs.data?.artist_page?.[sectionsKey]?.[key] !== false;
   const showSimilar = showSection('similar_artists');
   // in both views, the way dev's artist page always ended on similar artists.
   // it runs once the page is up: the loader fills a section it finds in the DOM
@@ -9592,27 +10210,33 @@ function ArtistDetailView({ artistId }: { artistId: number }) {
                         onClick={() => setShowArtistSettings(true)}
                       />,
                     ],
+                    [
+                      'review_lock',
+                      <ReviewLockButton
+                        entity="artist"
+                        id={artistId}
+                        name={artist.name}
+                        variant="toolbar"
+                      />,
+                    ],
+                    [
+                      'rename_hint',
+                      // #2141: what Preview rename would change, without opening it
+                      renameCheck.total > 0 ? (
+                        <ActionButton
+                          icon="folder"
+                          label={`${renameCheck.total} to rename`}
+                          title={renameHintTitle(renameCheck.total)}
+                          onClick={() => setShowReorganizeAll(true)}
+                        />
+                      ) : null,
+                    ],
                   ] as const
                 )
                   .filter(([id]) => toolbarButtons?.[id] !== false)
                   .map(([id, action]) => (
                     <Fragment key={id}>{action}</Fragment>
                   ))}
-                <ReviewLockButton
-                  entity="artist"
-                  id={artistId}
-                  name={artist.name}
-                  variant="toolbar"
-                />
-                {/* #2141: what Preview rename would change, without opening it */}
-                {renameCheck.total > 0 ? (
-                  <ActionButton
-                    icon="folder"
-                    label={`${renameCheck.total} to rename`}
-                    title={renameHintTitle(renameCheck.total)}
-                    onClick={() => setShowReorganizeAll(true)}
-                  />
-                ) : null}
                 <ArtistToolsMenu
                   onViewSettings={() => setShowViewSettings(true)}
                   artistId={artistId}
@@ -9713,7 +10337,12 @@ function ArtistDetailView({ artistId }: { artistId: number }) {
             </header>
           )}
 
-          <ArtistYourPlays artistId={artistId} artistName={artist.name} />
+          <ArtistYourPlays
+            artistId={artistId}
+            artistName={artist.name}
+            plays={showSection('your_plays')}
+            mostPlayed={showSection('most_played')}
+          />
 
           <div ref={heroSentinelRef} className={styles.heroSentinel} aria-hidden="true" />
           <div className={styles.releasesBar}>
@@ -9877,41 +10506,26 @@ function ArtistDetailView({ artistId }: { artistId: number }) {
             </>
           )}
           {releasesMode === 'all' ? (
-            <>
-              <div className={styles.musicVideosPanel}>
-                <ArtistVideosSection artistName={artist.name} />
-              </div>
-              <AppearsOnSection
-                artistId={artist.id}
-                artistName={artist.name}
-                onOpenAlbum={(a) =>
-                  void navigate({ search: (p) => ({ ...p, album: Number(a.id) }) })
-                }
-                onOpenArtist={(id) => openArtist(Number(id))}
-              />
-              <SimilarArtistsSection />
-            </>
-          ) : (
-            <>
-              {/* the artist's tracks on other artists' releases are in the
-                  library too: a featured artist's My Library was empty */}
-              <AppearsOnSection
-                artistId={artist.id}
-                artistName={artist.name}
-                onOpenAlbum={(a) =>
-                  void navigate({ search: (p) => ({ ...p, album: Number(a.id) }) })
-                }
-                onOpenArtist={(id) => openArtist(Number(id))}
-              />
-              {showSimilar ? <SimilarArtistsSection /> : null}
-            </>
-          )}
+            <div className={styles.musicVideosPanel}>
+              <ArtistVideosSection artistName={artist.name} />
+            </div>
+          ) : null}
+          {/* in both views: the artist's tracks on other artists' releases are
+              in the library too, a featured artist's My Library was empty */}
+          <AppearsOnSection
+            artistId={artist.id}
+            artistName={artist.name}
+            onOpenAlbum={(a) => void navigate({ search: (p) => ({ ...p, album: Number(a.id) }) })}
+            onOpenArtist={(id) => openArtist(Number(id))}
+          />
+          {showSimilar ? <SimilarArtistsSection /> : null}
           {showSection('concerts') ? (
             <ConcertsSection
               artistName={artist.name}
               mbid={String(artist.provider_ids?.musicbrainz ?? '')}
             />
           ) : null}
+          {showSection('concerts') ? <NewsSection artistName={artist.name} /> : null}
           {modalAction && INTERACTIVE_RE.test(modalAction.action) ? (
             <InteractiveSearchModal
               initialQuery={buildSearchQuery(artist.name, modalAction.action, modalAction.entity)}
@@ -13044,6 +13658,16 @@ function TrackRow(props: TrackRowProps) {
               )}
               {track.popular ? <PopularMark source={track.popular_source} /> : null}
               <InlineFileStatus status={track.file_status} linkedFrom={track.linked_from} />
+              {/* #2594: a song you don't have and chose not to want says so */}
+              {missing && !track.monitored ? (
+                <span
+                  className={styles.inlineDuplicate}
+                  data-not-wanted=""
+                  title="Not on your Wishlist, so SoulSync won't get it. Its heart wants it again"
+                >
+                  not wanted
+                </span>
+              ) : null}
               {(track.file_count ?? 0) > 1 ? (
                 <button
                   type="button"
@@ -13386,6 +14010,7 @@ function TrackRow(props: TrackRowProps) {
             entity="tracks"
             id={track.id}
             monitored={track.monitored}
+            owned={!missing}
             albumId={entityBase.albumId}
             trackNumber={track.track_number ?? undefined}
             discNumber={track.disc_number ?? undefined}
@@ -14182,14 +14807,15 @@ function TrackDetailModal({
             </section>
           </div>
         ) : null}
-        {tab === 'lyrics' ? <TrackLyricsPanel query={fileTagsQuery} /> : null}
+        {tab === 'lyrics' ? <TrackLyricsPanel query={fileTagsQuery} trackId={trackId} /> : null}
       </div>
     </ModalShell>
   );
 }
 
 function TrackMetadataForm({ track, onSaved }: { track: LibraryV2Track; onSaved: () => void }) {
-  const { busy, error, save } = useOverrideSave('track', track.id, onSaved);
+  const { busy, error, save, writeToFiles, setWriteToFiles, autoLock, setAutoLock } =
+    useOverrideSave('track', track.id, onSaved);
   const [title, setTitle] = useState(track.title ?? '');
   const [trackNumber, setTrackNumber] = useState(
     track.track_number === null ? '' : String(track.track_number),
@@ -14287,6 +14913,14 @@ function TrackMetadataForm({ track, onSaved }: { track: LibraryV2Track; onSaved:
         disabled={busy}
         onChange={setMood}
       />
+      <OverrideWriteOptions
+        idPrefix="lib2-track"
+        writeToFiles={writeToFiles}
+        autoLock={autoLock}
+        disabled={busy}
+        onWriteToFiles={setWriteToFiles}
+        onAutoLock={setAutoLock}
+      />
       {error ? <div className={styles.searchError}>{error}</div> : null}
       <div className={styles.modalActions}>
         {track.id && track.file ? <TrackWriteTagsButton trackId={track.id} /> : null}
@@ -14309,6 +14943,7 @@ function TrackMetadataForm({ track, onSaved }: { track: LibraryV2Track; onSaved:
           {busy ? 'Saving…' : 'Save'}
         </button>
       </div>
+      {track.id != null ? <HolidayFlag entity="track" id={track.id} disabled={busy} /> : null}
     </div>
   );
 }
@@ -14516,8 +15151,15 @@ function TrackTagsPanel({
   const [error, setError] = useState<string | null>(null);
 
   const editMutation = useMutation({
-    mutationFn: ({ key, value }: { key: string; value: string }) =>
-      editTrackFileTag(trackId, key, value, fileId),
+    mutationFn: ({
+      key,
+      value,
+      overrideLock,
+    }: {
+      key: string;
+      value: string;
+      overrideLock?: boolean;
+    }) => editTrackFileTag(trackId, key, value, fileId, Boolean(overrideLock)),
     onSuccess: () => {
       void queryClient.invalidateQueries({
         queryKey: [...LIBRARY_V2_QUERY_KEY, 'track-file-tags', trackId],
@@ -14539,6 +15181,20 @@ function TrackTagsPanel({
     },
   });
 
+  const lockMutation = useMutation({
+    mutationFn: ({ key, action }: { key: string; action: 'lock' | 'unlock' }) =>
+      toggleTrackFileTagLock(trackId, key, action, fileId),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({
+        queryKey: [...LIBRARY_V2_QUERY_KEY, 'track-file-tags', trackId],
+      });
+      setError(null);
+    },
+    onError: (err) => {
+      setError(err instanceof Error ? err.message : 'Failed to update tag lock');
+    },
+  });
+
   if (query.isLoading) {
     return <div className={styles.inlineLoading}>Reading tags from file…</div>;
   }
@@ -14554,6 +15210,8 @@ function TrackTagsPanel({
     return <p>{data?.reason || 'File tags not available.'}</p>;
   }
   const tags = data.tags ?? {};
+  const provenance = data.provenance ?? {};
+  const lockedSet = new Set((data.locked_fields ?? []).map((f) => f.toLowerCase()));
   const buckets = groupFileTags(tags);
 
   const handleStartEdit = (key: string, value: string) => {
@@ -14569,7 +15227,7 @@ function TrackTagsPanel({
       setError('Tag key cannot be empty');
       return;
     }
-    editMutation.mutate({ key: k, value });
+    editMutation.mutate({ key: k, value, overrideLock: lockedSet.has(k.toLowerCase()) });
   };
 
   const section = (title: string, entries: [string, string][], compact = false) =>
@@ -14624,6 +15282,8 @@ function TrackTagsPanel({
                 </div>
               );
             }
+            const isLocked = lockedSet.has(key.toLowerCase());
+            const prov = provenance[key.toLowerCase()] ?? provenance[key];
             return (
               <div
                 key={key}
@@ -14633,9 +15293,43 @@ function TrackTagsPanel({
                 title={canWrite ? 'Click to edit tag' : undefined}
                 onClick={canWrite ? () => handleStartEdit(key, value) : undefined}
               >
-                <span className={styles.fileTagKey}>{fileTagLabel(key)}</span>
+                <span className={styles.fileTagKey}>
+                  {fileTagLabel(key)}
+                  {isLocked ? (
+                    <span
+                      className={`${styles.fileTagChip} ${styles.fileTagChipInline}`}
+                      title="Locked against overwrites"
+                    >
+                      Locked
+                    </span>
+                  ) : null}
+                </span>
                 <span className={styles.fileTagValue}>
                   {value}
+                  {prov?.summary || (prov?.sources?.length ? prov.sources.join(' + ') : '') ? (
+                    <span
+                      className={`${styles.fileTagChip} ${styles.fileTagChipInline}`}
+                      title={`Sources: ${(prov.sources ?? []).join(', ')} (${Math.round((prov.confidence ?? 0) * 100)}%)`}
+                    >
+                      {prov.summary || prov.sources.join(' + ')}
+                    </span>
+                  ) : null}
+                  {canWrite ? (
+                    <button
+                      type="button"
+                      className={`${styles.btnGhost} ${styles.fileTagLockBtn}`}
+                      disabled={lockMutation.isPending}
+                      aria-label={
+                        isLocked ? `Unlock ${fileTagLabel(key)}` : `Lock ${fileTagLabel(key)}`
+                      }
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        lockMutation.mutate({ key, action: isLocked ? 'unlock' : 'lock' });
+                      }}
+                    >
+                      {isLocked ? 'Unlock' : 'Lock'}
+                    </button>
+                  ) : null}
                   {canWrite ? (
                     <span className={styles.editIndicator}>
                       <SvgIcon name="edit" />
@@ -14757,7 +15451,49 @@ function TrackTagsPanel({
   );
 }
 
-function TrackLyricsPanel({ query }: { query: FileTagsQuery }) {
+function TrackLyricsPanel({ query, trackId }: { query: FileTagsQuery; trackId: number | null }) {
+  const queryClient = useQueryClient();
+  const canWrite = useLibraryV2CanWrite();
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const fetchMutation = useMutation({
+    mutationFn: () => fetchLibraryV2TrackLyrics(trackId as number),
+    onMutate: () => setActionError(null),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: LIBRARY_V2_QUERY_KEY });
+      void query.refetch();
+      window.showToast?.('Lyrics fetched and embedded.', 'success');
+    },
+    onError: (error) => {
+      const msg = mutationErrorMessage(error, 'Lyrics fetch failed');
+      setActionError(msg);
+      window.showToast?.(msg, 'error');
+    },
+  });
+
+  const whisperMutation = useMutation({
+    mutationFn: () => generateLibraryV2TrackLyrics(trackId as number, { overwrite: true }),
+    onMutate: () => setActionError(null),
+    onSuccess: (res) => {
+      void queryClient.invalidateQueries({ queryKey: LIBRARY_V2_QUERY_KEY });
+      void query.refetch();
+      const suffix = res.model ? ` (${res.model})` : '';
+      if (res.embedded === false) {
+        window.showToast?.(
+          `Synced lyrics saved as .lrc with Whisper${suffix}, but embedding into the audio tag failed.`,
+          'warning',
+        );
+      } else {
+        window.showToast?.(`Synced lyrics generated with Whisper${suffix}.`, 'success');
+      }
+    },
+    onError: (error) => {
+      const msg = mutationErrorMessage(error, 'Whisper lyrics generation failed');
+      setActionError(msg);
+      window.showToast?.(msg, 'error');
+    },
+  });
+
   if (query.isLoading) {
     return <div className={styles.inlineLoading}>Reading lyrics from file…</div>;
   }
@@ -14773,10 +15509,45 @@ function TrackLyricsPanel({ query }: { query: FileTagsQuery }) {
     return <p>{data?.reason || 'File tags not available.'}</p>;
   }
   const text = data.tags?.lyrics || data.tags?.unsyncedlyrics || '';
-  if (!text.trim()) {
-    return <p className={styles.muted}>No lyrics embedded in this file.</p>;
-  }
-  return <div className={styles.lyricsText}>{text}</div>;
+  const hasLyrics = Boolean(text.trim());
+  const busy = fetchMutation.isPending || whisperMutation.isPending;
+
+  return (
+    <div>
+      {canWrite && trackId ? (
+        <div className={styles.tagEditActions} style={{ marginBottom: '0.75rem' }}>
+          {!hasLyrics ? (
+            <button
+              type="button"
+              className={styles.btnTagCancel}
+              disabled={busy}
+              onClick={() => fetchMutation.mutate()}
+            >
+              {fetchMutation.isPending ? 'Fetching from LRClib…' : 'Fetch from LRClib'}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className={hasLyrics ? styles.btnTagCancel : styles.btnTagSave}
+            disabled={busy}
+            onClick={() => whisperMutation.mutate()}
+          >
+            {whisperMutation.isPending
+              ? 'Transcribing with Whisper…'
+              : hasLyrics
+                ? 'Regenerate with Whisper'
+                : 'Generate with Whisper'}
+          </button>
+        </div>
+      ) : null}
+      {actionError ? <p className={styles.sourceInfoError}>{actionError}</p> : null}
+      {hasLyrics ? (
+        <div className={styles.lyricsText}>{text}</div>
+      ) : (
+        <p className={styles.muted}>No lyrics embedded in this file.</p>
+      )}
+    </div>
+  );
 }
 
 const SOURCE_SERVICE_LABELS: Record<string, string> = {

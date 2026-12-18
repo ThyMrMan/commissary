@@ -1,29 +1,25 @@
-**SoulSync 3.7.0 is out** :musical_note:
+**SoulSync 3.7.3 is out** :musical_note:
 
-**SoulSync now has its own player.** Your movies, TV, music, YouTube, audiobooks, podcasts and live guide, straight from your server, like a Plex or Jellyfin player. Open it with **Open the player** at the top of the sidebar. The first time, an admin runs a short setup: name the server, sort folders into libraries (4K, Kids, Anime) and choose who sees what. Every profile arranges its own rows.
+**Tagging v2.** The full Picard field set, lyrics and the best cover in every format, per-field locks, a preview before any write and one-click undo, plus Tag Health and Make it perfect.
 
-**The app.** The player on Android phones, tablets and TV, with offline downloads. Pair it by scanning the QR in Settings, Devices.
-Repo: <https://github.com/Nezreka/soulsync-mobile-app>
-APK: <https://github.com/Nezreka/soulsync-mobile-app/releases/latest>
+**The music player.** Karaoke lyrics with translation, AutoMix with gapless albums and DJ mode, a quality chip, a 10-band EQ with AutoEQ presets, album rails and song radio on the web.
 
-**Notifications.** New episodes, good new films, requests and more, per profile, with quiet hours.
+**Paste a music link.** Spotify, Tidal, Qobuz, YouTube, Bandcamp and more, in any search box: play, wish or download it.
 
-**Skip intro, parties and casting.** Skip intro from the file's chapters, watch parties, and Chromecast that plays anything.
+**Year in Listening.** A new beat-synced story with music videos, trading cards and a keepsake card studio.
 
-**Video without a media server.** SoulSync Standalone scans your movie and TV folders itself, and Plex and Jellyfin can run as one library.
+**Music apps.** Artists and albums you don't own, an album's missing tracks, more Discover lists as playlists, and edits made in your apps kept on your playlists.
 
-**Backups.** One Backups page, every database covered, a restore that checks first, and a repair for a damaged database. "Keep 5" keeping only one is fixed.
+**Video.** A movie in two libraries, Leaving Soon, download cleanup, Play buttons, .strm folders, an audio language fallback and wishlist search.
 
-**Requests and people.** A playlist's songs are one request (#2302) and members can ask for a feature (#2304).
+**Downloads.** Search grabs from torrents and usenet now import, files finish in hidden staging, and one status read per torrent client.
 
-**Playlists.** Search public playlists by name (#2305), sync several at once with or without downloading (#2309), and songs only YouTube has download from their own video (#2306).
+**Library and more.** Keep only the songs you like, ReadMeABook audiobook requests filled by SoulSync, Plex Home users picked at sign in, genre-sorted libraries, suggested songs in your playlists, ReplayGain on a night schedule, kids profiles kept off explicit music and shared household weather.
 
-**Search.** Identify a song by listening (thanks Jygijiji).
+**Backups.** A backup folder of your own, how many to keep, a full export that finishes on a busy library, and SQLite 3.54.1 in Docker.
 
-**Downloads.** Four ways a download could lose a file are closed, and deep verify can catch fake lossless (off by default).
+**Big libraries.** Repair jobs, Navidrome updates and the wishlist keep up on a million files, and a stuck database write can't hang the server.
 
-**Extension 0.3.0.** Faster, more accurate badges: <https://github.com/Nezreka/soulsync-extension/releases/tag/v0.3.0>
-
-**Thanks** to savemosca, EffakT, PapaBearDoes, TaunGadd, jonjomckay, adityaanikam and Jygijiji for their PRs.
+**Fixes.** #2454 to #2631. Thanks @DCFrost, @hedigrrr1, @nick2000713, @savemosca, @TaunGadd, @zhyph, @Gambit-Checkmate, @SHANNWD, @Gamttae and @rogerr90 for PRs, and @PfannkuchenWolf, @SeadogsBooty, @cremonies, @QT3496, @katdotmov and everyone who reported.
 
 Full notes on GitHub.

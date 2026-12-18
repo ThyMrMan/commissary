@@ -262,7 +262,7 @@ describe('filters', () => {
     expect(screen.getByRole('button', { name: /Filters/ }).textContent).toContain('1');
     fireEvent.click(chip);
     await waitFor(() => expect(router.state.location.search).toMatchObject({ quality: '' }));
-  });
+  }, 30_000); // a busy CI box took over 15s to draw the grid
 
   it('the filters menu closes on Escape and a click outside', async () => {
     renderPage();
@@ -288,7 +288,8 @@ describe('filters', () => {
     expect(
       await screen.findByRole('button', { name: 'Remove filter: Not on Watchlist' }),
     ).toBeInTheDocument();
-  });
+    // a heavy first render: 12-14 s here, past 15 s on a busy ci runner (dec 10)
+  }, 30_000);
 
   it('ignores a made-up quality value in the url', async () => {
     renderPage('/library?quality=perfect');

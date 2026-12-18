@@ -18,6 +18,7 @@ import type { LibraryV2ArtistSummary } from '../-library-v2.types';
 
 import {
   LIBRARY_V2_QUERY_KEY,
+  deleteLibraryV2ArtistsWithFiles,
   deleteLibraryV2Entity,
   fetchLibraryV2ArtistIds,
   fetchLibraryV2JobStatus,
@@ -26,9 +27,11 @@ import {
   setLibraryV2QualityProfile,
   startLibraryV2DiscographyRefresh,
   startLibraryV2ScopedSearch,
+  type LibraryV2BulkFileDeletePreview,
   type LibraryV2ListFilters,
 } from '../-library-v2.api';
 import { LOCK_QUERY_KEY, setLocksBulk } from '../-review-lock.api';
+import { BulkDeleteFilesDialog } from './library-bulk-delete-files';
 import css from './library-bulk.module.css';
 import styles from './library-v2-page.module.css';
 
@@ -239,6 +242,10 @@ async function confirmed(options: {
   return Boolean(await window.showConfirmDialog(options));
 }
 
+/** #2548: a scrolled list can hold hundreds of picks; from here on, even an
+ *  undoable action asks first */
+export const LARGE_SELECTION = 50;
+
 const plural = (n: number, one: string, many = `${one}s`) =>
   `${n.toLocaleString()} ${n === 1 ? one : many}`;
 
@@ -275,6 +282,7 @@ export function ArtistBulkBar({
   const run = useBulkRun();
   const [profile, setProfile] = useState('');
   const [loadingAll, setLoadingAll] = useState(false);
+  const [deleteIds, setDeleteIds] = useState<number[] | null>(null);
   const profiles = useQuery({ ...libraryV2QualityProfilesQueryOptions(), enabled: canWrite });
   const count = selection.selected.size;
   const pageIds = pageArtists.map((a) => a.id);
@@ -319,6 +327,16 @@ export function ArtistBulkBar({
         message: `Take ${plural(list.length, 'artist')} off your Watchlist? New releases from them stop being added to your Wishlist. Nothing on disk is touched.`,
         confirmText: 'Remove',
         destructive: true,
+      }))
+    )
+      return;
+    if (
+      on &&
+      list.length >= LARGE_SELECTION &&
+      !(await confirmed({
+        title: addLabel,
+        message: `Add ${plural(list.length, 'artist')} to your Watchlist? Their new releases start going on your Wishlist.`,
+        confirmText: 'Add',
       }))
     )
       return;
@@ -392,6 +410,16 @@ export function ArtistBulkBar({
       }))
     )
       return;
+    if (
+      on &&
+      list.length >= LARGE_SELECTION &&
+      !(await confirmed({
+        title: 'Lock',
+        message: `Lock ${plural(list.length, 'artist')}? Automatic jobs stop changing their details and files until you unlock them.`,
+        confirmText: 'Lock',
+      }))
+    )
+      return;
     // one request for the lot: the lock route takes a list
     try {
       const updated = await setLocksBulk('artist', list, on);
@@ -422,6 +450,31 @@ export function ArtistBulkBar({
       await deleteLibraryV2Entity('artists', id);
       return 'done';
     });
+    selection.clear();
+    finish(result);
+  };
+
+  // #2333: delete the files too. the dialog says what goes and asks; then
+  // each artist takes the single delete's path, one at a time, its files
+  // into the deleted-files folder and the artist off the library
+  const deleteFiles = async (list: number[], preview: LibraryV2BulkFileDeletePreview) => {
+    setDeleteIds(null);
+    const refused = new Set(preview.blocked.map((b) => b.id));
+    const result = await runBulk(
+      'Delete files',
+      list,
+      async (id) => {
+        if (refused.has(id)) return 'skipped';
+        const answer = await deleteLibraryV2ArtistsWithFiles([id]);
+        const failed = answer.results.find((r) => !r.ok);
+        if (failed) {
+          const name = known.get(id)?.name ?? `Artist ${id}`;
+          throw new Error(`${name}: ${failed.error ?? 'not deleted'}`);
+        }
+        return 'done';
+      },
+      1,
+    );
     selection.clear();
     finish(result);
   };
@@ -479,7 +532,7 @@ export function ArtistBulkBar({
           className={css.link}
           onClick={() => selection.setMany(pageIds, !allOnPage)}
         >
-          {allOnPage ? 'Unselect this page' : 'Select this page'}
+          {allOnPage ? 'Unselect shown' : 'Select shown'}
         </button>
         {totalMatching > count ? (
           <button
@@ -601,6 +654,14 @@ export function ArtistBulkBar({
               >
                 Remove from library
               </button>
+              <button
+                type="button"
+                className={styles.btnDangerGhost}
+                disabled={busy || !canWrite}
+                onClick={() => setDeleteIds(ids())}
+              >
+                Delete files…
+              </button>
             </>
           ) : null}
           {canWrite ? (
@@ -630,6 +691,13 @@ export function ArtistBulkBar({
             </button>
           ) : null}
         </div>
+      ) : null}
+      {deleteIds ? (
+        <BulkDeleteFilesDialog
+          ids={deleteIds}
+          onCancel={() => setDeleteIds(null)}
+          onConfirm={(preview) => void deleteFiles(deleteIds, preview)}
+        />
       ) : null}
     </div>
   );

@@ -24,6 +24,8 @@ export interface PlayItem {
   subtitle?: string;
   /** square or poster art for the transport bar and lock screen */
   artwork?: string | null;
+  /** optional motion artwork video URL (Wave 4b) */
+  animatedArtwork?: string | null;
   /** a wide still for video and the full screen view */
   backdrop?: string | null;
   /** its page in the player */
@@ -39,6 +41,11 @@ export interface PlayItem {
   /** who/what it belongs to, saved with progress (a show, an album, a podcast) */
   parentId?: string;
   parentTitle?: string;
+  /** a song's place on its album, when the page knows (smart levelling checks album order) */
+  trackNumber?: number | null;
+  discNumber?: number | null;
+  /** the playlist it was started from: one set to "don't count plays" keeps it out of history */
+  playlistId?: number;
 }
 
 export const MEDIA_KIND: Record<ItemType, MediaKind> = {
@@ -71,7 +78,11 @@ export interface Part {
 
 export interface Chapter {
   start: number;
+  /** where it ends (the next one's start); none for a book's or the last */
+  end?: number | null;
   title: string;
+  /** its picture (a video's, made in the background), once there is one */
+  thumb?: string | null;
 }
 
 export type RepeatMode = 'off' | 'all' | 'one';

@@ -27,6 +27,9 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core.player.progress import clean_meta
+from utils.logging_config import get_logger
+
+logger = get_logger("player.presence")
 
 # a screen that hasn't said anything for this long has stopped
 STALE_SECONDS = 75
@@ -74,10 +77,13 @@ class Session:
     ip: Optional[str] = None
     client: Dict[str, Any] = field(default_factory=dict)
     stream: Dict[str, Any] = field(default_factory=dict)
+    # the paired device beating, when one is: "play on" reads what a screen
+    # it drives is playing (api/player_remote.py)
+    device_id: Optional[str] = None
 
 
 # what visible_to never hands a member
-PRIVATE_FIELDS = ("session", "shared", "ip", "client", "stream")
+PRIVATE_FIELDS = ("session", "shared", "ip", "client", "stream", "device_id")
 
 _sessions: Dict[Tuple[int, str], Session] = {}
 # admin orders waiting for a screen's next beat
@@ -156,7 +162,8 @@ def clean_client(v: Any) -> Dict[str, Any]:
 
 
 def beat(profile_id: int, body: Any, *, now: Optional[float] = None, shared: bool = True,
-         ip: Optional[str] = None, client: Optional[Dict[str, Any]] = None) -> Optional[Session]:
+         ip: Optional[str] = None, client: Optional[Dict[str, Any]] = None,
+         device_id: Optional[str] = None) -> Optional[Session]:
     """a screen is playing something (or paused on it). None when an admin
     just stopped this screen: its beats aren't kept for a little while."""
     if not isinstance(body, dict):
@@ -190,13 +197,22 @@ def beat(profile_id: int, body: Any, *, now: Optional[float] = None, shared: boo
             # what the screen says it is wins over what the request looks like
             client={**(client or {}), **told},
             # a beat that doesn't say how it plays keeps what the last one said
-            stream=stream or (old.stream if same and old else {}))
+            stream=stream or (old.stream if same and old else {}),
+            device_id=str(device_id) if device_id is not None else None)
         _sessions[key] = s
         if len(_sessions) > MAX_SESSIONS:
             _sweep(t)
         # still over (many fresh session ids at once): the longest quiet go
         while len(_sessions) > MAX_SESSIONS:
             _sessions.pop(min(_sessions, key=lambda k: _sessions[k].seen), None)
+    # a player that ran dry since its last beat (not a seek): heavy background
+    # work steps aside for a while (core/background_work)
+    if body.get("buffering") is True and s.playing:
+        try:
+            from core.background_work import get_governor
+            get_governor().report_stall()
+        except Exception:  # noqa: BLE001 - the beat matters more
+            logger.debug("couldn't report a stall", exc_info=True)
     return s
 
 

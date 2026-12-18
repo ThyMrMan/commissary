@@ -40,6 +40,33 @@ from core.library2.locks import DDL as _LOCK_DDL
 logger = get_logger("database.library2_schema")
 
 
+# a start-up pass that reads the whole library runs at most this often
+RECORDING_HOME_EVERY_S = 24 * 3600
+
+
+def _pass_ran_recently(conn, name: str, every_s: float) -> bool:
+    """the pass finished less than ``every_s`` ago (lib2_startup_passes);
+    False when that can't be read, so the pass runs as before"""
+    import time
+    try:
+        conn.execute("CREATE TABLE IF NOT EXISTS lib2_startup_passes"
+                     " (name TEXT PRIMARY KEY, done_at REAL NOT NULL)")
+        row = conn.execute("SELECT done_at FROM lib2_startup_passes WHERE name=?",
+                           (name,)).fetchone()
+        return bool(row) and time.time() - float(row[0]) < every_s
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _pass_done(conn, name: str) -> None:
+    import time
+    try:
+        conn.execute("INSERT OR REPLACE INTO lib2_startup_passes (name, done_at) VALUES (?, ?)",
+                     (name, time.time()))
+    except Exception as exc:  # noqa: BLE001 - it simply runs again next start
+        logger.debug("startup pass %s not marked done: %s", name, exc)
+
+
 # --- Artists -----------------------------------------------------------------
 # One row per artist. ``monitored`` / ``monitor_new_items`` are user config;
 # everything else is metadata. ``external_ids`` is a JSON object keyed by source
@@ -101,6 +128,7 @@ CREATE TABLE IF NOT EXISTS lib2_albums (
     filed_release TEXT NOT NULL DEFAULT '{}',         -- how the last download filed it ($albumtype inputs); reorganize reuses it
     release_date TEXT,
     year INTEGER,
+    original_release_date TEXT,                       -- when the release first came out (#2053), the Album Release Year healer's
     spotify_id TEXT,
     musicbrainz_id TEXT,                              -- MB *release* id, same namespace as lib2_release_editions.musicbrainz_id
     musicbrainz_release_group_id TEXT,                -- MB *release group*: the level several pressings share (core/library2/mb_reconcile.py)
@@ -170,6 +198,7 @@ CREATE TABLE IF NOT EXISTS lib2_tracks (
     explicit INTEGER,
     genius_lyrics TEXT,
     copyright TEXT,
+    original_release_date TEXT,                       -- a song's own first release on a compilation (#2053)
     play_count INTEGER NOT NULL DEFAULT 0,
     last_played TIMESTAMP,
     stable_id TEXT,                                   -- provider-less identity (audit P1-12); minted once, survives reset+reimport
@@ -301,6 +330,8 @@ _INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_lib2_albums_type ON lib2_albums(album_type)",
     "CREATE INDEX IF NOT EXISTS idx_lib2_albums_legacy ON lib2_albums(legacy_album_id)",
     "CREATE INDEX IF NOT EXISTS idx_lib2_albums_origin ON lib2_albums(origin)",
+    # the release calendar reads a window of days (core/library2/release_calendar)
+    "CREATE INDEX IF NOT EXISTS idx_lib2_albums_release_date ON lib2_albums(release_date)",
     # imports on the soulsync media server look the album up by these, once
     # per track inside the import transaction (album_grouping, side_effects):
     # unindexed that was a full table scan per downloaded track
@@ -446,6 +477,10 @@ _ADDED_COLUMNS = (
      "ALTER TABLE lib2_artists ADD COLUMN genres_locked INTEGER NOT NULL DEFAULT 0"),
     ("lib2_albums", "genres_locked",
      "ALTER TABLE lib2_albums ADD COLUMN genres_locked INTEGER NOT NULL DEFAULT 0"),
+    # #2487: which provider wrote the genres, so a genre source order can keep
+    # one vocabulary (core/library2/genre_source.py). NULL: from before
+    ("lib2_artists", "genres_source", "ALTER TABLE lib2_artists ADD COLUMN genres_source TEXT"),
+    ("lib2_albums", "genres_source", "ALTER TABLE lib2_albums ADD COLUMN genres_source TEXT"),
     # The media-server link. lib2 had no way to say "this row is the server's
     # <id>", which is the only handle a play-count sync or an incremental scan
     # has — see §50.4.4.25. Both halves are needed: the id is only unique
@@ -711,6 +746,13 @@ _ADDED_COLUMNS = (
     # trg_lib2_mirror_outbox_key; see _ensure_mirror_outbox_keys.
     ("lib2_mirror_outbox", "entity_key",
      "ALTER TABLE lib2_mirror_outbox ADD COLUMN entity_key TEXT"),
+    # #2053: when a release, and a song on a compilation, first came out.
+    # The Album Release Year healer stores it, Re-tag projects it into the
+    # ORIGINALDATE / ORIGINALYEAR tags. A provider refresh never writes it.
+    ("lib2_albums", "original_release_date",
+     "ALTER TABLE lib2_albums ADD COLUMN original_release_date TEXT"),
+    ("lib2_tracks", "original_release_date",
+     "ALTER TABLE lib2_tracks ADD COLUMN original_release_date TEXT"),
 )
 
 
@@ -1177,22 +1219,23 @@ def _backfill_artist_name_keys(cursor: Any) -> int:
     ``name_key IS NULL``, which the index answers as a seek, so it costs
     nothing once the library is keyed.
     """
-    from core.library2.importer import NAME_FOLD_CHARS, NAME_FOLD_VERSION, normalize_name
+    from core.text.normalize import NAME_FOLD_VERSION
+    from core.text.normalize import artist_name_key as normalize_name
 
     rows = cursor.execute(
         "SELECT id, name FROM lib2_artists WHERE name_key IS NULL"
     ).fetchall()
     updates = [(normalize_name(row[1]), row[0]) for row in rows if row[1]]
-    # #2321: keys made before the fold still hold the hyphen or ordinal sign
-    # as typed. re-keyed once per fold version, so the scan is not every start
+    # keys made by an older version of the key (#2321: the fold; v2: comma
+    # spacing) are re-keyed once per version. every keyed row is read, so
+    # whatever the key's last change was, no stored key is left behind
     cursor.execute("CREATE TABLE IF NOT EXISTS _lib2_name_key_fold "
                    "(version INTEGER PRIMARY KEY, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
     if cursor.execute("SELECT 1 FROM _lib2_name_key_fold WHERE version=?",
                       (NAME_FOLD_VERSION,)).fetchone() is None:
-        glob = "*[" + NAME_FOLD_CHARS + "]*"
         for row in cursor.execute(
                 "SELECT id, name, name_key FROM lib2_artists "
-                "WHERE name_key IS NOT NULL AND name GLOB ?", (glob,)).fetchall():
+                "WHERE name_key IS NOT NULL AND name IS NOT NULL").fetchall():
             key = normalize_name(row[1])
             if key != row[2]:
                 updates.append((key, row[0]))
@@ -1625,6 +1668,12 @@ def ensure_library_v2_schema(connection: Any, *, run_backfills: bool = True) -> 
         ensure_maintenance_event_schema(cursor)
     except Exception as e:  # noqa: BLE001
         logger.error("maintenance-event schema failed (will retry next start): %s", e)
+    # #2549: a track title the scan took back from its file, with its undo
+    try:
+        from core.library2.title_heals import ensure_title_heals_schema
+        ensure_title_heals_schema(cursor)
+    except Exception as e:  # noqa: BLE001
+        logger.error("title-heals schema failed (will retry next start): %s", e)
     try:
         from core.library2.catalogue_identity import ensure_catalogue_identity_schema
         ensure_catalogue_identity_schema(cursor)
@@ -1696,6 +1745,10 @@ def ensure_library_v2_schema(connection: Any, *, run_backfills: bool = True) -> 
     # what each file that imported without a match most likely is
     from core.library2.unmatched_identify import ensure_unmatched_match_schema
     ensure_unmatched_match_schema(cursor)
+    # each file's loudness, measured when its tags have none (the players
+    # level with it). additive, rebuildable from the files
+    from core.loudness import ensure_schema as ensure_loudness_schema
+    ensure_loudness_schema(cursor)
     # #2229: no artist row keeps a provider's "Various Artists" id
     try:
         from core.library2.various_artists_guard import ensure_various_artists_guard
@@ -1705,6 +1758,31 @@ def ensure_library_v2_schema(connection: Any, *, run_backfills: bool = True) -> 
     if run_backfills:
         run_library_v2_backfills(connection)
     logger.debug("Library schema ensured")
+
+
+def repair_object_labels(cursor: Any) -> int:
+    """labels stored as a provider's object, qobuz's ``{'name': ..., 'id': ...}``
+    written as text: back to the name. scoped by the broken shape, so a healthy
+    library finds nothing"""
+    import ast
+    fixed = 0
+    for table in ("lib2_albums", "lib2_artists"):
+        try:
+            rows = cursor.execute(
+                f"SELECT id, label FROM {table} WHERE label LIKE '{{''name'':%'").fetchall()  # noqa: S608
+        except Exception:  # noqa: BLE001 - a table from before the column
+            continue
+        for row in rows:
+            row_id, raw = row[0], row[1]
+            try:
+                parsed = ast.literal_eval(raw)
+            except (ValueError, SyntaxError):
+                continue
+            name = parsed.get("name") if isinstance(parsed, dict) else None
+            name = name.strip() if isinstance(name, str) else ""
+            cursor.execute(f"UPDATE {table} SET label = ? WHERE id = ?", (name or None, row_id))  # noqa: S608
+            fixed += 1
+    return fixed
 
 
 def run_library_v2_backfills(connection: Any, *, commit: bool = False,
@@ -1743,6 +1821,16 @@ def run_library_v2_backfills(connection: Any, *, commit: bool = False,
     def _report(stage: str, done: int, total: int) -> None:
         if progress is not None:
             progress(stage, done, total)
+
+    if not _stopped():
+        try:
+            fixed = repair_object_labels(cursor)
+            stats["object_labels"] = fixed
+            if fixed:
+                logger.info("Repaired %d record labels stored as a provider object", fixed)
+            _commit()
+        except Exception as e:  # noqa: BLE001
+            logger.error("record label repair failed (will retry next start): %s", e)
 
     if not _stopped():
         try:
@@ -1914,13 +2002,20 @@ def run_library_v2_backfills(connection: Any, *, commit: bool = False,
         # album. Runs after the edition backfill on purpose — it needs the
         # recordings that pass has just materialized.
         try:
-            from core.library2.recording_links import prefer_album_home
-            moved = prefer_album_home(connection)
-            stats["recording_home"] = moved
-            if moved.get("rehomed"):
-                logger.info("Re-homed %d file(s) onto the album that owns the song",
-                            moved["rehomed"])
-            _commit()
+            # a whole-library join: seconds on a small library, 10+ minutes on
+            # 1.2M files, paid again on every restart. once a day is enough
+            # for a pass that only settles which release owns a song
+            if _pass_ran_recently(connection, "recording_home", RECORDING_HOME_EVERY_S):
+                stats["recording_home"] = {"skipped": 1}
+            else:
+                from core.library2.recording_links import prefer_album_home
+                moved = prefer_album_home(connection)
+                stats["recording_home"] = moved
+                if moved.get("rehomed"):
+                    logger.info("Re-homed %d file(s) onto the album that owns the song",
+                                moved["rehomed"])
+                _pass_done(connection, "recording_home")
+                _commit()
         except Exception as e:  # noqa: BLE001
             logger.error("recording-home pass failed (will retry next start): %s", e)
 

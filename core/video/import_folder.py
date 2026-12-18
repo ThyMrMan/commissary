@@ -67,7 +67,9 @@ def _skip_name(name: str) -> bool:
 def load_settings(db) -> Dict[str, Any]:
     path = str(db.get_setting(SETTING_PATH) or "").strip()
     auto = str(db.get_setting(SETTING_AUTO) or "").strip().lower() in ("1", "true", "yes", "on")
-    return {"path": path, "auto": auto}
+    from core.video import client_adopt
+    return {"path": path, "auto": auto, "adopt": client_adopt.enabled(db),
+            "adopt_left": client_adopt.left_for_you(db)[:20]}
 
 
 def save_settings(db, body: Dict[str, Any]) -> Dict[str, Any]:
@@ -81,6 +83,9 @@ def save_settings(db, body: Dict[str, Any]) -> Dict[str, Any]:
                 logger.info("import folder: couldn't create %s", path)
     if "auto" in body:
         db.set_setting(SETTING_AUTO, "1" if body.get("auto") in (True, 1, "1", "true", "on") else "0")
+    if "adopt" in body:
+        from core.video import client_adopt
+        client_adopt.set_enabled(db, body.get("adopt") in (True, 1, "1", "true", "on"))
     return load_settings(db)
 
 
@@ -199,7 +204,7 @@ def guess(entry: Dict[str, Any]) -> Dict[str, Any]:
     main_stem = os.path.splitext(os.path.basename(main or ""))[0]
 
     if is_dir:
-        claimed = map_pack(files, root=entry.get("path"))["claimed"]
+        claimed = map_pack(files, want_season=parsed.get("season"), root=entry.get("path"))["claimed"]
         episodes = sorted(claimed.keys())
     else:
         episodes = episode_keys_for(name)
@@ -366,7 +371,7 @@ def _identity(g: Dict[str, Any], m: Dict[str, Any], override: Optional[Dict[str,
             ident["scope"] = "movie" if kind == "movie" else ("series" if g.get("episodes") and g.get("scope") == "series" else "episode")
         ident.update({"kind": kind, "tmdb_id": o.get("tmdb_id"), "title": o.get("title") or ident["title"],
                       "year": o.get("year") if o.get("year") not in ("", None) else None,
-                      "poster_url": o.get("poster_url")})
+                      "poster_url": o.get("poster_url"), "picked": True})
         if ident["scope"] == "episode":
             for k in ("season", "episode"):
                 if o.get(k) not in (None, ""):
@@ -417,6 +422,10 @@ def import_entry(db, entry: Dict[str, Any], ident: Dict[str, Any], *,
         scope = ident["scope"]
         ctx = {"scope": scope, "title": ident.get("title"), "year": ident.get("year"),
                "via": "import_folder"}
+        if ident.get("picked"):
+            # the user said what this is: a file name that reads as another
+            # title ('S01E07 - Prison Without Walls') must not overrule them
+            ctx["picked_by_user"] = True
         if scope == "episode":
             ctx.update({"season": ident["season"], "episode": ident["episode"]})
         src = (entry.get("main") or _main_file(entry.get("files") or [])) if scope != "series" else None
@@ -672,6 +681,15 @@ def ensure_started(db_provider: Callable) -> None:
                     auto_pass(db)
             except Exception:   # noqa: BLE001
                 logger.exception("import folder: automatic pass failed")
+            # torrents added to the client by hand, in soulsync's categories (#2570)
+            try:
+                db = db_provider()
+                if db is not None:
+                    from core.video import client_adopt
+                    if client_adopt.enabled(db):
+                        client_adopt.adopt_once(db)
+            except Exception:   # noqa: BLE001
+                logger.exception("picking up the client's downloads failed")
 
     threading.Thread(target=loop, name="video-import-folder", daemon=True).start()
 

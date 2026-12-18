@@ -991,7 +991,7 @@ export function FindingsSurface({
 
       const deadIds = withType(TYPE_DEAD);
       if (deadIds.length > 0) {
-        deadAction = await prompts.promptDeadFile();
+        deadAction = await prompts.promptDeadFile(deadIds.length);
         if (!deadAction) return;
       }
 
@@ -1234,7 +1234,7 @@ export function FindingsSurface({
         // sending it would only add a string nothing reads.
         if (fixAction === 'safe') fixAction = null;
       } else if (group.finding_type === TYPE_DEAD) {
-        fixAction = await prompts.promptDeadFile();
+        fixAction = await prompts.promptDeadFile(count);
         if (!fixAction) return;
       } else if (group.finding_type === TYPE_ACOUSTID) {
         fixAction = await prompts.promptAcoustid(undefined, count);
@@ -2416,6 +2416,14 @@ function FindingCard({
                 title={`This ${finding.locked.entity_type} is reviewed and locked. Fix all leaves it alone. The button on this row still works.`}
               >
                 Locked
+              </span>
+            ) : null}
+            {finding.status === 'pending' && finding.details?.needs_confirmation ? (
+              <span
+                className="repair-finding-status-badge locked"
+                title="No provider confirms this. Fix all leaves it alone. The button on this row still works."
+              >
+                Check it
               </span>
             ) : null}
           </div>

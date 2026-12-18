@@ -9,7 +9,8 @@ import { useEffect, useSyncExternalStore } from 'react';
 
 import type { SettingsStore } from '../../settings-store';
 
-import { Card, NumberField, Row, Select, Switch } from '../../ui';
+import { Card, Chips, NumberField, Row, Select, Switch } from '../../ui';
+import { useCommit } from '../commit';
 import { CONCURRENCY, STREAM_SOURCES, resolveDownloads, toInt } from '../downloads';
 import { WishlistRules } from '../library-organization';
 import { YoutubeFollowCount } from '../library-video-organization';
@@ -337,6 +338,116 @@ export function MusicBehaviour({ store }: { store: SettingsStore }) {
   );
 }
 
+/** the slow-download rule (#2502): a job under the floor, or with an ETA past
+ *  the limit, for half an hour straight goes to the next release. 0 = off */
+function SlowDownloadRows() {
+  const { config } = useVideoDownloads();
+  const saveFloor = useCommit<HTMLInputElement>(() => void videoDownloads.save());
+  const saveEta = useCommit<HTMLInputElement>(() => void videoDownloads.save());
+  const text = (v: unknown) => (typeof v === 'number' || typeof v === 'string' ? String(v) : '0');
+  return (
+    <>
+      <Row
+        field
+        id="video-slow-floor-group"
+        label="Give up on downloads slower than"
+        htmlFor="video-slow-floor"
+        help="A torrent or usenet job under this speed for half an hour straight goes to the next release. 0 turns it off."
+        more="The stall check only catches a download that stops. This catches one that keeps crawling. It counts as a failed release, so the 5-in-2-days limit above still applies."
+      >
+        <NumberField
+          id="video-slow-floor"
+          unit="KB/s"
+          min="0"
+          step="1"
+          placeholder="0"
+          ref={saveFloor}
+          value={config ? text(config.slow_min_kbps ?? 0) : ''}
+          onChange={(event) => videoDownloads.edit({ slow_min_kbps: event.target.value })}
+        />
+      </Row>
+      <Row
+        field
+        id="video-slow-eta-group"
+        label="Or that would take longer than"
+        htmlFor="video-slow-eta"
+        help="A job whose time left stays past this for half an hour goes to the next release. 0 turns it off."
+      >
+        <NumberField
+          id="video-slow-eta"
+          unit="hours"
+          min="0"
+          step="1"
+          placeholder="0"
+          ref={saveEta}
+          value={config ? text(config.slow_max_eta_hours ?? 0) : ''}
+          onChange={(event) => videoDownloads.edit({ slow_max_eta_hours: event.target.value })}
+        />
+      </Row>
+    </>
+  );
+}
+
+/** the countries a search can ask a title's local name in (#2367): where
+ *  private trackers name releases their own way */
+const TITLE_COUNTRIES: Array<{ key: string; label: string }> = [
+  { key: 'FR', label: 'France' },
+  { key: 'BE', label: 'Belgium' },
+  { key: 'CA', label: 'Canada' },
+  { key: 'DE', label: 'Germany' },
+  { key: 'AT', label: 'Austria' },
+  { key: 'CH', label: 'Switzerland' },
+  { key: 'IT', label: 'Italy' },
+  { key: 'ES', label: 'Spain' },
+  { key: 'MX', label: 'Mexico' },
+  { key: 'BR', label: 'Brazil' },
+  { key: 'PT', label: 'Portugal' },
+  { key: 'NL', label: 'Netherlands' },
+  { key: 'SE', label: 'Sweden' },
+  { key: 'DK', label: 'Denmark' },
+  { key: 'NO', label: 'Norway' },
+  { key: 'FI', label: 'Finland' },
+  { key: 'PL', label: 'Poland' },
+  { key: 'CZ', label: 'Czechia' },
+  { key: 'HU', label: 'Hungary' },
+  { key: 'RU', label: 'Russia' },
+  { key: 'TR', label: 'Turkey' },
+  { key: 'JP', label: 'Japan' },
+  { key: 'KR', label: 'South Korea' },
+  { key: 'CN', label: 'China' },
+];
+const MAX_TITLE_COUNTRIES = 3;
+
+function AltTitleCountries() {
+  const { config } = useVideoDownloads();
+  const picked = Array.isArray(config?.alt_title_countries)
+    ? (config.alt_title_countries as string[])
+    : [];
+  const toggle = (key: string, on: boolean) => {
+    const next = on ? [...picked, key] : picked.filter((k) => k !== key);
+    if (next.length > MAX_TITLE_COUNTRIES) return;
+    void videoDownloads.change({ alt_title_countries: next });
+  };
+  return (
+    <Row
+      stack
+      id="video-alt-title-countries-group"
+      label="Also search under the title used in"
+      help="Searches ask for a movie or show under the name these countries know it by too, from TMDB."
+      more="How to Train Your Dragon is “Dragons” in France, and French trackers name the releases that way. Up to three countries; each adds a couple of searches per title."
+    >
+      <Chips
+        id="video-alt-title-countries"
+        label="Countries whose titles are searched"
+        itemAttr="data-alt-title-country"
+        options={TITLE_COUNTRIES}
+        value={picked}
+        onToggle={toggle}
+      />
+    </Row>
+  );
+}
+
 /** the video side's rules: what happens when a download fails, the specials,
  *  and the YouTube follow count (each saves at once, or when its field is left) */
 export function VideoBehaviour() {
@@ -361,6 +472,25 @@ export function VideoBehaviour() {
             }
           />
         </Row>
+        <Row
+          id="video-block-unsafe-group"
+          label="Refuse releases that hold programs or shortcuts"
+          htmlFor="video-block-unsafe"
+          help="A torrent with an .exe, .lnk, .zipx or another program or shortcut in it is refused before it downloads, blocklisted, and the next release is grabbed."
+          more="That's malware dressed as a release. SoulSync only ever imports video files, so it never reached your library, but it used to download whole first. A full Blu-ray or DVD disc image is refused too, as a disc (its players aren't malware), since it can't be imported. The file list is read from the .torrent; a magnet has none yet, so it goes through as before."
+        >
+          <Switch
+            id="video-block-unsafe"
+            checked={config ? config.block_unsafe_files !== false : true}
+            onChange={(event) =>
+              void videoDownloads.change({ block_unsafe_files: event.target.checked })
+            }
+          />
+        </Row>
+        <SlowDownloadRows />
+      </Card>
+      <Card title="Searching" hint="Movies and TV. Saves at once.">
+        <AltTitleCountries />
       </Card>
       <Card title="Monitoring" hint="What is hunted. Saves at once.">
         <MonitorSpecialsRow />

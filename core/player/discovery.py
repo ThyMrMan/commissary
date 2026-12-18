@@ -38,7 +38,7 @@ KEY_RE = re.compile(r"^[a-z0-9_-]{1,80}$")
 _PROVIDERS = ("spotify", "deezer", "itunes", "musicbrainz", "discogs", "hydrabase", "jiosaavn", "bandcamp")
 
 # personalized_playlists kinds the other sections already show from their own store
-_PICKS_ELSEWHERE = {"fresh_tape", "archives", "listening_mix", "seasonal_mix", "daily_mix"}
+_PICKS_ELSEWHERE = {"fresh_tape", "archives", "listening_mix", "seasonal_mix", "daily_mix", "holiday_mix"}
 _PICKS_ORDER = ("hidden_gems", "popular_picks", "discovery_shuffle", "time_machine", "genre_playlist")
 _PICKS_BLURB = {
     "hidden_gems": "Deeper cuts you might have missed",
@@ -454,10 +454,34 @@ def _for_you_card(key: str, name: str, blurb: str, tracks: List[Dict[str, Any]],
     return _card(key, name, blurb, "made", tracks, owned=True, updated_at=when)
 
 
+_FOR_YOU_WARMING: set[tuple[str, int]] = set()
+
+
+def _warm_for_you_bg(db: Any, pid: int) -> None:
+    """Build On Repeat / Repeat Rewind in a background thread so list_for stays instant."""
+    import threading
+    key = (_db_key(db), int(pid))
+    if key in _FOR_YOU_WARMING:
+        return
+    _FOR_YOU_WARMING.add(key)
+
+    def _run() -> None:
+        try:
+            for k in ("on-repeat", "repeat-rewind"):
+                try:
+                    _for_you_open(db, pid, k)
+                except Exception:  # noqa: BLE001 - optional mix
+                    logger.debug("for-you bg warm %s failed", k, exc_info=True)
+        finally:
+            _FOR_YOU_WARMING.discard(key)
+
+    threading.Thread(target=_run, daemon=True, name=f"for-you-warm-{pid}").start()
+
+
 def _for_you_shelf(db: Any, pid: int) -> List[Dict[str, Any]]:
     """on repeat, repeat rewind and blends, as the discover page last served
     them (its warmer keeps that answer per profile) or as last opened here.
-    neither: they stay off the shelf rather than being built for it"""
+    never blocks the shelf: warms in the background if cold."""
     import sys
     cards: Dict[str, Dict[str, Any]] = {}
     dr = sys.modules.get("api.discover_routes")
@@ -481,6 +505,8 @@ def _for_you_shelf(db: Any, pid: int) -> List[Dict[str, Any]]:
     for (d, p, key), (at, card) in list(_for_you_seen.items()):
         if d == dbk and p == pid and time.monotonic() - at < _FOR_YOU_TTL:
             cards.setdefault(key, card)
+    if "on-repeat" not in cards or "repeat-rewind" not in cards:
+        _warm_for_you_bg(db, pid)
     order = {"on-repeat": 0, "repeat-rewind": 1}
     return sorted(cards.values(), key=lambda c: (order.get(c["key"], 2), c["key"]))
 
@@ -536,10 +562,26 @@ def _blocked(db: Any, pid: int):
     return BlockedArtists.load(db, pid)
 
 
-def _without_blocked(cards: List[Dict[str, Any]], blocked) -> List[Dict[str, Any]]:
-    """the discover page's rule: a blocked artist's songs go, and a playlist
-    whose songs all went goes with them"""
-    if blocked.is_empty:
+# holiday music on purpose (#2332): these keep their christmas songs
+_HOLIDAY_CARDS = ("holiday", "seasonal-christmas")
+
+
+def _holiday(db: Any):
+    """the holiday policy when it takes songs out today, else None"""
+    try:
+        from core.holiday_music import policy
+        found = policy(db)
+    except Exception:  # noqa: BLE001 - no policy, nothing taken out
+        logger.debug("holiday policy unreadable", exc_info=True)
+        return None
+    return None if found.allows_holiday else found
+
+
+def _without_blocked(cards: List[Dict[str, Any]], blocked, holiday: Any = None) -> List[Dict[str, Any]]:
+    """the discover page's rule: a blocked artist's songs go, holiday songs
+    out of season go (#2332), and a playlist whose songs all went goes with
+    them"""
+    if blocked.is_empty and holiday is None:
         return cards
     out = []
     for c in cards:
@@ -547,7 +589,12 @@ def _without_blocked(cards: List[Dict[str, Any]], blocked) -> List[Dict[str, Any
         if tracks is None:
             out.append(c)
             continue
-        kept = [t for t in tracks if not blocked.blocks_work(t)]
+        season = None if c["key"] in _HOLIDAY_CARDS else holiday
+        blocked.prime(t.get("artist_name") or t.get("artist") for t in tracks if isinstance(t, dict))
+        # a card made from your library keeps its genres (a block shapes suggestions)
+        kept = [t for t in tracks if not (blocked.blocks_work(t)
+                                          or (not c["owned"] and blocked.blocks_genre(t, work=True)))
+                and not (season is not None and season.is_holiday(t))]
         if not kept:
             continue
         if len(kept) != len(tracks):
@@ -557,15 +604,61 @@ def _without_blocked(cards: List[Dict[str, Any]], blocked) -> List[Dict[str, Any
     return out
 
 
+def _holiday_card(db: Any, pid: int, *, cached_only: bool = True) -> List[Dict[str, Any]]:
+    """#2332: in season, a mix of the holiday music you own"""
+    from core.holiday_music import holiday_mix, policy
+    if not policy(db).shows_holiday_mix:
+        return []
+    from core.personalized.for_you import _owned
+    ids = [str(r["id"]) for r in holiday_mix(db, cached_only=cached_only)]
+    if not ids:
+        return []
+    with db._get_connection() as conn:
+        owned = _owned(conn, ids)
+    tracks = [_owned_row(owned[i]) for i in ids if i in owned]
+    if not tracks:
+        return []
+    return [_card("holiday", "Holiday", "The holiday music in your library", "made", tracks, owned=True)]
+
+
+def _flow_tiles(db: Any, pid: int, *, hide_explicit: bool = False) -> List[str]:
+    """flow is made when it's opened, so its card had no songs to take
+    pictures from and showed none. the albums this profile played most in
+    its last 500 plays stand in (an index read, no mix built). a profile
+    that hides explicit songs gets no explicit album on its cover (Dec 6:
+    the kids' Flow showed a parental advisory cover)"""
+    from core.listening_scope import listening_owner
+    clean = " AND COALESCE(t.explicit, 0) = 0" if hide_explicit else ""
+    try:
+        owner = listening_owner(db, pid)
+        with db._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT t.album_id, COUNT(*) AS n FROM ("
+                " SELECT lib2_track_id, played_at FROM listening_history"
+                " WHERE profile_id = ? AND lib2_track_id IS NOT NULL"
+                " ORDER BY played_at DESC LIMIT 500) h"
+                " JOIN lib2_tracks t ON t.id = h.lib2_track_id"
+                " WHERE t.album_id IS NOT NULL" + clean +
+                " GROUP BY t.album_id ORDER BY n DESC, MAX(h.played_at) DESC LIMIT 4",
+                (owner,)).fetchall()
+    except Exception:  # noqa: BLE001 - no pictures is the old card
+        logger.debug("flow tiles failed", exc_info=True)
+        return []
+    return [f"/api/library/v2/artwork/album/{int(r[0])}?size=thumb" for r in rows]
+
+
 def _flow_card(db: Any, pid: int) -> List[Dict[str, Any]]:
     if not _has_history(db, pid):
         return []
-    return [_card("flow", "Flow", "Your songs, nonstop", "made", None, owned=True)]
+    card = _card("flow", "Flow", "Your songs, nonstop", "made", None, owned=True)
+    card["cover_tiles"] = _flow_tiles(db, pid)
+    return [card]
 
 
 # every family in shelf order, and the key prefix each one answers for
 _FAMILIES: Tuple[Tuple[str, Callable[[Any, int], List[Dict[str, Any]]]], ...] = (
     ("flow", _flow_card),
+    ("holiday", _holiday_card),
     ("daily-", _daily),
     ("for-you", _for_you_shelf),
     ("mood-", _moods),
@@ -581,7 +674,40 @@ def _public(card: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in card.items() if not k.startswith("_")}
 
 
-def list_for(db: Any, profile_id: int) -> List[Dict[str, Any]]:
+def _explicit_ids(db: Any, ids: Sequence[int]) -> set:
+    """which of these library tracks are explicit (one read, in chunks)"""
+    out: set = set()
+    ids = sorted({int(i) for i in ids if i})
+    try:
+        with db._get_connection() as conn:
+            for i in range(0, len(ids), 500):
+                part = ids[i:i + 500]
+                out.update(r[0] for r in conn.execute(
+                    "SELECT id FROM lib2_tracks WHERE explicit = 1 AND id IN (%s)"
+                    % ",".join("?" * len(part)), part))
+    except Exception:  # noqa: BLE001 - covers as they were, never a broken shelf
+        logger.debug("explicit covers check failed", exc_info=True)
+    return out
+
+
+def _clean_covers(db: Any, cards: List[Dict[str, Any]]) -> None:
+    """a profile that hides explicit songs never sees them, so its covers
+    don't show them either: each card's pictures are taken again from its
+    songs that aren't explicit"""
+    def lid(t):
+        try:
+            return int(t.get("lib2_track_id") or 0)
+        except (TypeError, ValueError):
+            return 0
+    with_songs = [c for c in cards if c.get("_tracks")]
+    bad = _explicit_ids(db, [lid(t) for c in with_songs for t in c["_tracks"]])
+    if not bad:
+        return
+    for c in with_songs:
+        c["cover_tiles"] = _tiles([t for t in c["_tracks"] if lid(t) not in bad])
+
+
+def list_for(db: Any, profile_id: int, *, hide_explicit: bool = False) -> List[Dict[str, Any]]:
     """the profile's discovery playlists, in sections, empty ones left out.
     stored rows only: nothing is built or fetched for the shelf"""
     pid = int(profile_id)
@@ -591,7 +717,12 @@ def list_for(db: Any, profile_id: int) -> List[Dict[str, Any]]:
             cards.extend(family(db, pid))
         except Exception:  # noqa: BLE001 - one broken source never empties the shelf
             logger.warning("discovery playlists: %s failed", name, exc_info=True)
-    cards = _without_blocked(cards, _blocked(db, pid))
+    cards = _without_blocked(cards, _blocked(db, pid), _holiday(db))
+    if hide_explicit:
+        _clean_covers(db, cards)
+        for c in cards:
+            if c.get("key") == "flow":
+                c["cover_tiles"] = _flow_tiles(db, pid, hide_explicit=True)
     out = []
     for sid, label in SECTIONS:
         shelf = [_public(c) for c in cards if c["section"] == sid]
@@ -626,9 +757,10 @@ def _find(db: Any, pid: int, key: str) -> Optional[Dict[str, Any]]:
     if card is None:
         return None
     blocked = _blocked(db, pid)
-    if blocked.is_empty:
+    holiday = _holiday(db)
+    if blocked.is_empty and holiday is None:
         return card
-    kept = _without_blocked([card], blocked)
+    kept = _without_blocked([card], blocked, holiday)
     if kept:
         return kept[0]
     # every song blocked: an empty playlist, not a missing one

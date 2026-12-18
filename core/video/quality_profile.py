@@ -75,6 +75,9 @@ AUDIO_MODES = ("any", "surround", "lossless", "atmos")
 # tagged with one of the languages (or MULTI) first, require = skip the rest.
 # a release with no tag is the original audio, so require skips it.
 LANGUAGE_MODES = ("off", "prefer", "require")
+# #2556, all opt in: a profile left alone ranks and imports exactly as before
+UNTAGGED_AUDIO = ("english", "unknown")   # what a release with no language tag is
+MULTI_AUDIO = ("match", "unknown")        # whether MULTI / dual audio counts as a match
 # which library a title on this profile is filed in: the main Movies / TV
 # folder, or the 4K one (Settings > Folders > Video, off until switched on)
 LIBRARIES = ("main", "4k")
@@ -106,9 +109,27 @@ def default_profile() -> dict:
         "prefer_repack": True,
         "audio_language_mode": "off",
         "audio_languages": [],
+        # #2556: the fallback policy. untagged / MULTI read as a match today;
+        # 'unknown' gives them no points and lets the after-download check decide
+        "untagged_audio": "english",
+        "multi_audio": "match",
+        # the original audio with full subtitles in this language is acceptable
+        "audio_fallback": False,
+        "fallback_subtitle_language": "en",
+        # the audio you want ranks above a better quality tier
+        "language_first": False,
+        # read the file's audio and subtitle tracks after it downloads, and
+        # leave it unresolved when neither the audio nor the fallback is met
+        "verify_languages": False,
         "library": "main",
         "max_movie_gb": 0,      # per-item size guard, split by runtime (0 = no limit)
         "max_episode_gb": 0,
+        # season pack preferences & size caps (#2345):
+        # prefer_packs | prefer_episodes | packs_only | episodes_only
+        "season_pack_preference": "prefer_packs",
+        "season_pack_min_missing": 3,
+        "max_season_pack_gb": 0,
+        "max_season_pack_episode_gb": 0,
         # preferred size (#2033): a tie-break only, closer ranks higher among
         # releases that tie on quality and custom formats. 0 = off
         "preferred_movie_gb": 0,
@@ -199,6 +220,16 @@ def normalize(raw: Any) -> dict:
     d["prefer_repack"] = bool(raw.get("prefer_repack", d["prefer_repack"]))
     if raw.get("audio_language_mode") in LANGUAGE_MODES:
         d["audio_language_mode"] = raw["audio_language_mode"]
+    if raw.get("untagged_audio") in UNTAGGED_AUDIO:
+        d["untagged_audio"] = raw["untagged_audio"]
+    if raw.get("multi_audio") in MULTI_AUDIO:
+        d["multi_audio"] = raw["multi_audio"]
+    for key in ("audio_fallback", "language_first", "verify_languages"):
+        if key in raw:
+            d[key] = bool(raw.get(key))
+    fsl = str(raw.get("fallback_subtitle_language") or "").strip().lower()
+    if fsl in AUDIO_LANGUAGES:
+        d["fallback_subtitle_language"] = fsl
     if str(raw.get("library") or "").strip().lower() in LIBRARIES:
         d["library"] = str(raw["library"]).strip().lower()
     al = raw.get("audio_languages")
@@ -208,6 +239,19 @@ def normalize(raw: Any) -> dict:
 
     d["max_movie_gb"] = _clamp_size(raw.get("max_movie_gb"))
     d["max_episode_gb"] = _clamp_size(raw.get("max_episode_gb"))
+    # season pack preferences & size limits (#2345)
+    sp_pref = str(raw.get("season_pack_preference") or "").strip().lower()
+    sp_aliases = {"prefer": "prefer_packs", "never": "episodes_only", "auto": "prefer_packs"}
+    sp_pref = sp_aliases.get(sp_pref, sp_pref)
+    if sp_pref in ("prefer_packs", "prefer_episodes", "packs_only", "episodes_only"):
+        d["season_pack_preference"] = sp_pref
+    d["season_pack_min_missing"] = max(1, min(50, _coerce_int(raw.get("season_pack_min_missing"), d["season_pack_min_missing"])))
+    d["max_season_pack_gb"] = _clamp_size(raw.get("max_season_pack_gb"))
+    try:
+        sp_ep = round(max(0.0, min(50.0, float(raw.get("max_season_pack_episode_gb") or 0))), 1)
+    except (TypeError, ValueError):
+        sp_ep = 0.0
+    d["max_season_pack_episode_gb"] = int(sp_ep) if sp_ep == int(sp_ep) else sp_ep
     # preferred size, in tenths of a GB (episodes live under 1 GB). never above
     # the hard cap, a target past it could never be grabbed
     for pref, cap in (("preferred_movie_gb", "max_movie_gb"),

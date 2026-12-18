@@ -158,9 +158,9 @@ def credit_release_artist(credit: Any, known_names=()) -> str:
     ``credit`` is a whole credit line: its first artist. '' when it is one
     artist's name. ``known_names``: other names the release credits, which
     prove a line is a list, as the library's own artists do."""
-    from core.imports.collab_artist import credit_lead_artist, library_has_artist
-    return credit_lead_artist(str(credit or ""), [n for n in known_names if n],
-                              library_has_artist)
+    from core.imports.collab_artist import credit_lead_artist
+    from core.library2.artist_lookup import credit_knowledge
+    return credit_lead_artist(str(credit or ""), [n for n in known_names if n], **credit_knowledge())
 
 
 def _primary_artist_provider_id(ti: Dict[str, Any]) -> Optional[str]:
@@ -548,6 +548,22 @@ def _adopt_release_mbid(conn, album_id: int, release_mbid: str) -> None:
     _adopt_external_id(conn, "lib2_albums", int(album_id), "musicbrainz", release_mbid)
 
 
+def _fill_track_length(conn, track_id: int, file_path: str) -> None:
+    """Give a track with no length its file's (milliseconds). Never replaces one."""
+    try:
+        row = conn.execute("SELECT duration FROM lib2_tracks WHERE id=?", (int(track_id),)).fetchone()
+        if not row or (row[0] or 0) > 0:
+            return
+        from core.audio_length import file_length_ms
+        length = file_length_ms(file_path)
+        if length:
+            conn.execute(
+                "UPDATE lib2_tracks SET duration=? WHERE id=? AND (duration IS NULL OR duration <= 0)",
+                (length, int(track_id)))
+    except Exception as exc:  # noqa: BLE001 - a length is never worth failing an import
+        logger.debug("track length fill failed (%s): %s", file_path, exc)
+
+
 def _find_or_create_track(conn, album_id: int, artist_id: int, title: str, *,
                           track_number: Optional[int],
                           spotify_track_id: Optional[str] = None,
@@ -647,6 +663,78 @@ def _find_or_create_track(conn, album_id: int, artist_id: int, title: str, *,
     except Exception as exc:  # noqa: BLE001 - never fail track creation
         logger.debug("edition attachment failed (track %s): %s", track_id, exc)
     return track_id
+
+
+def _store_download_credits(conn, track_id: int, ti: Dict[str, Any], source: Optional[str],
+                            track_provider_id: Optional[str]) -> int:
+    """Keep the artist list the download's source gave for this track, ids
+    and all, as that source's credit snapshot: the evidence every later
+    credit decision reads, without asking the source again.
+
+    Only a list naming two or more artists with ids: a search result often
+    carries just the main artist (Deezer's ``artist``, not its
+    ``contributors``), and a one-artist snapshot from it would read as "the
+    source credits one artist" and keep the credit fetcher from asking for
+    the full list. Only when the track holds that very id at the source: a
+    list belongs to its match. Returns how many credits were added; never
+    raises."""
+    try:
+        from core.library2.provider_credits import CREDIT_SOURCES, _credited, link_credited_artists
+        from core.library2.worker_support import stored_provider_id
+
+        namespace = _provider_namespace(track_provider_id, source)
+        artists = ti.get("artists") if isinstance(ti.get("artists"), list) else []
+        if namespace not in CREDIT_SOURCES or len(_credited(artists)) < 2:
+            return 0
+        if str(stored_provider_id(conn, "track", track_id, namespace) or "") != \
+                str(_clean_provider_id(track_provider_id) or ""):
+            return 0
+        return link_credited_artists(conn, "track", int(track_id), namespace, artists)
+    except Exception as exc:  # noqa: BLE001 - a credit list is evidence, never a blocker
+        logger.debug("download credits for track %s not kept: %s", track_id, exc)
+        return 0
+
+
+def _add_upgraded_guests(conn, track_id: int, upgraded: Any) -> int:
+    """the guests the import's own full credit list names that the library
+    lacks (#2486): deezer's search gives the main artist only, the wanted row
+    was seeded from it, and Re-tag then proposed stripping the guests the
+    file carries. added only when that list holds every artist the library
+    already credits, in order, so a catalogue credit from another source is
+    never replaced or reordered; each guest is a featured credit after the
+    ones there. returns how many were added; never raises"""
+    if not isinstance(upgraded, dict) or not isinstance(upgraded.get("artists"), list):
+        return 0
+    try:
+        names = [str(a.get("name") or "").strip() for a in upgraded["artists"] if isinstance(a, dict)]
+        names = [n for n in names if n]
+        stored = conn.execute(
+            "SELECT ar.name, ta.position FROM lib2_track_artists ta "
+            "JOIN lib2_artists ar ON ar.id = ta.artist_id WHERE ta.track_id=? ORDER BY ta.position",
+            (int(track_id),)).fetchall()
+        have = [str(r[0] or "").casefold() for r in stored]
+        wanted = [n.casefold() for n in names]
+        if not have or len(wanted) <= len(have) or wanted[:len(have)] != have:
+            return 0
+        position = max(int(r[1] or 0) for r in stored) + 1
+        ids = {str(a.get("name") or "").strip().casefold(): str(a.get("id") or "")
+               for a in upgraded["artists"] if isinstance(a, dict)}
+        added = 0
+        for name in names[len(have):]:
+            artist_id = _find_or_create_artist(conn, name, spotify_id=ids.get(name.casefold()) or None,
+                                               source=upgraded.get("source"))
+            if not artist_id:
+                continue
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO lib2_track_artists(track_id, artist_id, role, position) "
+                "VALUES (?, ?, 'featured', ?)", (int(track_id), int(artist_id), position))
+            if cur.rowcount:
+                added += 1
+                position += 1
+        return added
+    except Exception as exc:  # noqa: BLE001 - a credit is decoration on a match that succeeded
+        logger.debug("upgraded guest credits for track %s not added: %s", track_id, exc)
+        return 0
 
 
 # Public aliases for reuse outside this module (§52.8 early materialization,
@@ -1127,6 +1215,11 @@ def link_download_into_library_v2(context: Dict[str, Any], *,
                         "UPDATE lib2_tracks SET track_artist=COALESCE(NULLIF(track_artist,''), ?) "
                         "WHERE id=?", (artist_name, track_id))
 
+            if track_id and use_provider_ids:
+                _store_download_credits(conn, track_id, ti, identity_source, spotify_track_id)
+            if track_id:
+                _add_upgraded_guests(conn, track_id, context.get("_source_track_credits"))
+
             if not fallback:
                 _adopt_album_image(conn, album_id, _download_album_image(canonical_album, album_raw))
                 # how this download filed the release, for a later reorganize
@@ -1137,6 +1230,11 @@ def link_download_into_library_v2(context: Dict[str, Any], *,
                 # a simple download): its isrc comes along (#1921)
                 from core.library2.tag_cache import adopt_track_isrc
                 adopt_track_isrc(conn, track_id, fallback["isrc"])
+
+            if track_id:
+                # #2465: the standalone import never stored a length, so every
+                # scanned song had none. only an empty one is filled
+                _fill_track_length(conn, track_id, file_path)
 
             fmt = file_path.rsplit(".", 1)[-1].lower() if "." in file_path else None
             bitrate = sample_rate = bit_depth = None

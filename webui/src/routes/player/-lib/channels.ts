@@ -19,8 +19,9 @@ import type {
 } from '../-player.types';
 import type { GuideItem, ScheduleOptions } from './schedule';
 
+import { guideCollections } from './collections';
 import { youtubeThumb } from './images';
-import { posterUrl } from './rails';
+import { posterUrl, youtubeVideoHref } from './rails';
 
 export type ChannelKind =
   | 'type'
@@ -34,6 +35,7 @@ export type ChannelKind =
   | 'playlist'
   | 'rule'
   | 'server'
+  | 'live'
   | 'music'
   | 'vibe';
 
@@ -47,6 +49,8 @@ export interface Channel {
   ordered?: boolean;
   /** songs: the grid shows blocks, not three-minute slivers */
   music?: boolean;
+  /** live TV channel id from /api/live/channels (tuned via /api/live/tune) */
+  liveChannelId?: string;
   /** the classic guide channel number, given once the list is sorted */
   number?: number;
   /** how it's programmed for this profile (what it has seen, day parts): the guide and the tuner alike */
@@ -134,9 +138,7 @@ export function youtubeItem(video: CatalogYoutube): GuideItem {
     seconds: video.duration_seconds ?? 0,
     art: youtubeThumb(video.thumbnail_url, 'card', video.id),
     kind: 'youtube',
-    href: video.channel_id
-      ? `/player/youtube/${encodeURIComponent(video.channel_id)}`
-      : '/player/youtube',
+    href: youtubeVideoHref(video.id, video.channel_id) ?? '/player/youtube',
   };
 }
 
@@ -834,7 +836,9 @@ export function channelArt(channel: Pick<Channel, 'pool'>, n = 4): string[] {
   return out;
 }
 
-/** Build 24/7 live channels from SoulSync Collection Studio collections (1:1 parity with Android). */
+/** 24/7 live channels from the collections switched to show in the guide, in
+ * the server's order (1:1 parity with Android). one switched off is just gone,
+ * a lineup entry for it matches nothing and is skipped. */
 export function studioCollectionChannels(
   collections: readonly {
     id: number;
@@ -842,13 +846,14 @@ export function studioCollectionChannels(
     media_type: 'movie' | 'show';
     members: number[];
     pinned?: boolean;
+    guide?: boolean;
   }[],
   catalog: VideoCatalog,
 ): Channel[] {
   const movieById = new Map(catalog.movies.map((m) => [m.id, m]));
   const showById = new Map(catalog.shows.map((x) => [x.id, x]));
   const out: Channel[] = [];
-  for (const col of collections) {
+  for (const col of guideCollections(collections)) {
     const pool: GuideItem[] = [];
     if (col.media_type === 'movie') {
       for (const id of col.members) {

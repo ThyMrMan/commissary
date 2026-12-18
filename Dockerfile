@@ -21,6 +21,38 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
+# SQLite with the WAL-reset corruption fix (#2584). Debian trixie's 3.46.1 doesn't
+# have it (fixed upstream in 3.51.3, sqlite.org/wal.html#walresetbug), and
+# soulsync writes from many threads in WAL mode with a checkpoint worker, the
+# case it hits. built with Debian's compile options so nothing else changes;
+# the runtime stage puts it in front of Debian's copy. the sha256 is of the
+# tarball whose sqlite3.c matches the SHA3-256 sqlite.org lists for 3.54.1
+# the sqlite3 tool is built from the same source: the database repair (.recover)
+# runs it, and Debian's refuses to start against a newer library
+ARG SQLITE_YEAR=2026
+ARG SQLITE_VERSION=3540100
+ARG SQLITE_SHA256=926ef8d3eab93fbf6e06011901273eec076b25594a4e1cdadd50c987f4f6d64e
+RUN set -e; cd /tmp; \
+    python -c "import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], 'sqlite.tgz')" \
+        "https://www.sqlite.org/${SQLITE_YEAR}/sqlite-autoconf-${SQLITE_VERSION}.tar.gz"; \
+    echo "${SQLITE_SHA256}  sqlite.tgz" | sha256sum -c -; \
+    tar xzf sqlite.tgz; cd sqlite-autoconf-${SQLITE_VERSION}; \
+    OPTS="-DSQLITE_THREADSAFE=1 -DSQLITE_USE_URI=1 -DSQLITE_SECURE_DELETE -DHAVE_ISNAN \
+        -DSQLITE_ALLOW_ROWID_IN_VIEW -DSQLITE_ENABLE_DBPAGE_VTAB -DSQLITE_ENABLE_LOAD_EXTENSION \
+        -DSQLITE_ENABLE_COLUMN_METADATA -DSQLITE_ENABLE_DBSTAT_VTAB \
+        -DSQLITE_ENABLE_FTS3 -DSQLITE_ENABLE_FTS3_PARENTHESIS -DSQLITE_ENABLE_FTS3_TOKENIZER \
+        -DSQLITE_ENABLE_FTS4 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_MATH_FUNCTIONS \
+        -DSQLITE_ENABLE_PREUPDATE_HOOK -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_SESSION \
+        -DSQLITE_ENABLE_STMTVTAB -DSQLITE_ENABLE_UNLOCK_NOTIFY -DSQLITE_ENABLE_UPDATE_DELETE_LIMIT \
+        -DSQLITE_LIKE_DOESNT_MATCH_BLOBS -DSQLITE_SOUNDEX -DSQLITE_DIRECT_OVERFLOW_READ \
+        -DSQLITE_DEFAULT_RECURSIVE_TRIGGERS=1 -DSQLITE_MAX_SCHEMA_RETRY=25 \
+        -DSQLITE_MAX_VARIABLE_NUMBER=250000 -DSQLITE_MAX_DEFAULT_PAGE_SIZE=32768"; \
+    mkdir -p /opt/sqlite/lib /opt/sqlite/bin; \
+    gcc -O2 -fPIC -shared $OPTS sqlite3.c -o /opt/sqlite/lib/libsqlite3.so.0 \
+        -Wl,-soname,libsqlite3.so.0 -lpthread -ldl -lm; \
+    gcc -O2 $OPTS shell.c sqlite3.c -o /opt/sqlite/bin/sqlite3 -lpthread -ldl -lm; \
+    cd /tmp; rm -rf /tmp/sqlite*
+
 # Create virtualenv and install dependencies
 RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
@@ -28,6 +60,16 @@ ENV PATH="/opt/venv/bin:$PATH"
 COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
+
+# AI subtitles on an NVIDIA GPU (the :cuda tag): the cuBLAS and cuDNN 9 libraries
+# for CUDA 12 that CTranslate2 needs, as pip wheels (~2 GB, so never in the
+# default image). SoulSync loads them itself; no LD_LIBRARY_PATH needed.
+#   docker build --build-arg WHISPER_CUDA=1 -t soulsync:cuda .
+# then run with --gpus all (the NVIDIA container toolkit on the host).
+ARG WHISPER_CUDA=0
+RUN if [ "$WHISPER_CUDA" = "1" ]; then \
+        pip install --no-cache-dir nvidia-cublas-cu12 "nvidia-cudnn-cu12==9.*"; \
+    fi
 
 # yt-dlp must track YouTube faster than its stable channel ships — stable can
 # lag months behind a breaking YouTube change while extraction is broken
@@ -58,9 +100,36 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libarchive-tools \
     libchromaprint-tools \
     rubberband-cli \
-    sqlite3 \
     unzip \
     && rm -rf /var/lib/apt/lists/*
+
+# GPU video conversion for the player (free drivers from Debian main only).
+# ffmpeg above already has nvenc, vaapi and qsv built in; these are the
+# user-space drivers it needs to reach the card through /dev/dri:
+#   mesa-va-drivers        AMD (and other mesa GPUs) over VA-API, amd64 + arm64
+#   intel-media-va-driver  Intel Broadwell and newer over VA-API (amd64)
+#   i965-va-driver         older Intel (Sandy Bridge to Coffee Lake) (amd64)
+#   libmfx-gen1.2          Intel Quick Sync runtime, Tiger Lake and newer (amd64)
+#   vainfo                 `docker exec soulsync-webui vainfo` shows what the card offers
+# NVIDIA needs nothing here: the nvidia container runtime mounts its driver
+# (see docker-compose.yml). about 60 MB on amd64, mostly mesa and the intel
+# driver. the free intel driver leaves out some shader kernels, so a few
+# older Intel chips decode but can't encode on it; build with
+# --build-arg INTEL_NONFREE=1 for Debian's non-free driver instead.
+ARG INTEL_NONFREE=0
+RUN set -e; \
+    PKGS="mesa-va-drivers vainfo"; \
+    if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
+        if [ "$INTEL_NONFREE" = "1" ]; then \
+            sed -i 's/^Components: main$/Components: main non-free non-free-firmware/' /etc/apt/sources.list.d/debian.sources; \
+            PKGS="$PKGS intel-media-va-driver-non-free"; \
+        else \
+            PKGS="$PKGS intel-media-va-driver"; \
+        fi; \
+        PKGS="$PKGS i965-va-driver libmfx-gen1.2"; \
+    fi; \
+    apt-get update && apt-get install -y --no-install-recommends $PKGS && \
+    rm -rf /var/lib/apt/lists/*
 
 # Deno — JavaScript runtime for yt-dlp. YouTube gates its downloadable formats
 # behind JS challenges (nsig); without a JS runtime, yt-dlp's extraction is
@@ -70,6 +139,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # if the install ever breaks.
 RUN curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh && \
     deno --version
+
+# the fixed SQLite (#2584), ahead of Debian's: python's sqlite3 and the sqlite3
+# tool both load it. the build stops here if python doesn't get it
+COPY --from=builder /opt/sqlite/lib/libsqlite3.so.0 /usr/local/lib/libsqlite3.so.0
+COPY --from=builder /opt/sqlite/bin/sqlite3 /usr/local/bin/sqlite3
+# /usr/local/lib first on every platform: debian reads /etc/ld.so.conf.d in
+# name order, and on arm64 aarch64-linux-gnu.conf sorts before libc.conf (which
+# lists /usr/local/lib), so its own 3.46.1 won there (dev nightly, dec 11)
+RUN echo /usr/local/lib > /etc/ld.so.conf.d/00-soulsync-sqlite.conf && ldconfig && python -c "import sqlite3; v = tuple(map(int, sqlite3.sqlite_version.split('.'))); \
+print('sqlite', sqlite3.sqlite_version); assert v >= (3, 51, 3), 'sqlite without the WAL-reset fix'" && \
+    sqlite3 :memory: "select 'sqlite3 tool ' || sqlite_version()"
 
 # Copy pre-built virtualenv from builder
 COPY --from=builder /opt/venv /opt/venv

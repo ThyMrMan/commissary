@@ -82,7 +82,7 @@ DEFAULT_GENRES = [
     # Additional Pop
     "German Pop", "French Pop", "Turkish Pop",
     # Additional Latin
-    "Trap Latino", "Urbano Latino", "Tropicalia", "Mambo", "Bossa Nova",
+    "Trap Latino", "Urbano Latino", "Tropicalia", "Mambo",
     # Additional Reggae
     "Roots Reggae", "Lovers Rock",
     # Additional Jazz
@@ -90,7 +90,8 @@ DEFAULT_GENRES = [
     # Additional World
     "Qawwali", "Carnatic", "Hindustani",
     # Media
-    "Video Game Music", "Anime", "Soundtrack", "Film Score",
+    # (Soundtrack, Film Score and Bossa Nova are listed once, above: #2487)
+    "Video Game Music", "Anime",
     # Other
     "Experimental", "Avant-Garde", "Noise", "Spoken Word", "Comedy", "Instrumental",
     "A Cappella", "Worship", "Christian", "Christmas", "Holiday", "Easy Listening",
@@ -184,11 +185,29 @@ def filter_genres(genres, config_manager=None, *, artist_names=None):
 
     # Get user's whitelist (falls back to defaults if not configured)
     user_genres = config_manager.get('genre_whitelist.genres', None)
-    if user_genres and isinstance(user_genres, list):
-        lookup = _build_lookup(user_genres)
-    else:
-        lookup = _DEFAULT_LOOKUP
+    whitelist = user_genres if user_genres and isinstance(user_genres, list) else DEFAULT_GENRES
+    spelled = {}
+    for g in whitelist:
+        spelled.setdefault(_normalize_for_match(g), g)
 
-    # Filter — keep genres that match the whitelist (case-insensitive with normalization)
-    filtered = [g for g in genres if _normalize_for_match(g) in lookup]
-    return filtered
+    # keep what's on the whitelist (case-insensitive with normalization). one
+    # that isn't becomes its nearest parent that is (#2373: Pop Punk -> Punk
+    # Rock), or is dropped when none is. duplicates go, first one wins
+    from core.genre_tree import nearest_allowed, parents_for, roll_up_enabled
+    parents = parents_for(config_manager) if roll_up_enabled(config_manager) else None
+    out, seen = [], set()
+    for g in genres:
+        key = _normalize_for_match(g)
+        if key in spelled:
+            kept = g
+        elif parents is not None:
+            up = nearest_allowed(key, spelled, parents)
+            if up is None:
+                continue
+            key, kept = up, spelled[up]
+        else:
+            continue
+        if key and key not in seen:
+            seen.add(key)
+            out.append(kept)
+    return out

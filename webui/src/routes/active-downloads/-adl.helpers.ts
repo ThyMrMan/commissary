@@ -26,6 +26,7 @@ export function statusClass(status: string): AdlStatusClass {
       return 'active';
     case 'queued':
     case 'pending':
+    case 'waiting':
       return 'queued';
     case 'completed':
     case 'skipped':
@@ -56,6 +57,8 @@ export function statusLabel(status: string): { spinner: boolean; text: string } 
     case 'queued':
     case 'pending':
       return { spinner: false, text: 'Queued' };
+    case 'waiting':
+      return { spinner: false, text: 'Waiting' };
     case 'completed':
       return { spinner: false, text: 'Completed' };
     case 'skipped':
@@ -535,4 +538,54 @@ export function upgradeLine(dl: AdlDownload): string | null {
   const from = dl.upgrade_of?.label || String(dl.upgrade_of?.format || '').toUpperCase();
   const to = dl.status === 'completed' ? formatWord(dl.quality) : '';
   return to ? `${from} → ${to}` : `Replacing ${from}`;
+}
+
+// ── Quarantine kinds ──────────────────────────────────────────────────────
+
+/** The tag a quarantined row wears: what stopped it. */
+export const TRIGGER_TAGS: Record<string, string> = {
+  integrity: 'Failed integrity check',
+  acoustid: 'AcoustID mismatch',
+  acoustid_unverified: 'Not confirmed',
+  bit_depth: 'Bit depth filter',
+};
+
+export function triggerTag(trigger: string | undefined): string {
+  return TRIGGER_TAGS[String(trigger ?? '')] ?? 'Quarantined';
+}
+
+/** One kind of quarantined file the review menu can delete at once. */
+export interface QuarantineKind {
+  key: string;
+  /** "Delete all <label>" */
+  label: string;
+  /** "the 3 quarantined files <what>", in the confirm */
+  what: string;
+  matches: (entry: AdlQuarantineEntry) => boolean;
+}
+
+/** The copies already in the library, then one kind per trigger. */
+export const QUARANTINE_KINDS: QuarantineKind[] = [
+  {
+    key: 'in_library',
+    label: 'in your library',
+    what: 'whose track is already in your library',
+    matches: (entry) => entry.library_status === 'present',
+  },
+  ...Object.entries(TRIGGER_TAGS).map(([trigger, tag]) => ({
+    key: trigger,
+    label: tag,
+    what: `tagged “${tag}”`,
+    matches: (entry: AdlQuarantineEntry) => entry.trigger === trigger,
+  })),
+];
+
+/** The kinds these entries hold, each with its count, in menu order. */
+export function quarantineKinds(
+  entries: AdlQuarantineEntry[],
+): { kind: QuarantineKind; count: number }[] {
+  return QUARANTINE_KINDS.map((kind) => ({
+    kind,
+    count: entries.filter(kind.matches).length,
+  })).filter(({ count }) => count > 0);
 }

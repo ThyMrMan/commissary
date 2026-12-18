@@ -102,6 +102,35 @@ export interface Address {
   url: string;
 }
 
+/** where pairing stands (#2328): can a phone find this server right now */
+export interface PairingTarget {
+  ip: string;
+  port: number;
+  /** a home address; the others are for away from home */
+  home: boolean;
+}
+
+export interface PairingStatus {
+  state: 'connected' | 'connecting' | 'setting_up' | 'displaced' | 'off';
+  ready: boolean;
+  words: string;
+  error: string | null;
+  /** the https port the app connects to is open on this machine */
+  listening: boolean;
+  listener_error: string | null;
+  tls_port: number | null;
+  /** a phone at home can pair right now, straight to this server */
+  home_ready?: boolean;
+  /** what the https port serves: the public certificate, or the local one until it's issued */
+  certificate?: 'public' | 'local' | null;
+  /** while a Let's Encrypt (or pairing service) rate limit is waited out: when it asks again */
+  public_wait_until?: number | null;
+  /** a browser away from home gets in: Require sign-in is on and the public certificate is served */
+  browser_ready?: boolean;
+  targets: PairingTarget[];
+  upnp?: UpnpStatus;
+}
+
 export interface NewCode {
   id: number;
   code: string;
@@ -113,6 +142,8 @@ export interface NewCode {
   /** what the QR shows: a soulsync://pair link (older servers: missing) */
   qr_text?: string;
   warnings: string[];
+  /** older servers: missing */
+  connect?: PairingStatus;
 }
 
 export const getCodes = (signal?: AbortSignal) =>
@@ -154,6 +185,8 @@ export interface UpnpStatus {
   external_ip: string | null;
   external_port: number | null;
   internal_port: number;
+  /** turned on, but the router port waits for the public certificate */
+  waiting_for_certificate?: boolean;
 }
 
 export interface ServerInfo extends ServerIdentity {
@@ -164,6 +197,7 @@ export interface ServerInfo extends ServerIdentity {
   probe: Probe | null;
   guidance: Guidance[];
   upnp?: UpnpStatus;
+  connect?: PairingStatus;
 }
 
 export interface CheckResult {
@@ -209,6 +243,15 @@ export interface MusicApps {
   slots_range: [number, number];
   formats: string[];
   ffmpeg: boolean;
+  on_the_fly_enabled?: boolean;
+  on_the_fly_ttl_days?: number;
+  on_the_fly_promote_wishlist?: boolean;
+  /** the Daily Mixes listed as playlists in music apps (on unless turned off) */
+  show_daily_mixes?: boolean;
+  /** #2563: an album's missing tracks show, streamed on the fly */
+  show_missing_album_tracks?: boolean;
+  /** #2564: artists and albums you don't own, in search and on artist pages */
+  show_unowned_catalogue?: boolean;
 }
 
 export interface NewMusicApp {
@@ -232,4 +275,12 @@ export const saveMusicAppSettings = (body: {
   bridge?: Partial<Record<BridgeServer['id'], boolean>>;
   transcode_format?: string;
   transcode_slots?: number;
+  on_the_fly_enabled?: boolean;
+  on_the_fly_ttl_days?: number;
+  on_the_fly_promote_wishlist?: boolean;
+  show_daily_mixes?: boolean;
+  /** #2563: an album's missing tracks show, streamed on the fly */
+  show_missing_album_tracks?: boolean;
+  /** #2564: artists and albums you don't own, in search and on artist pages */
+  show_unowned_catalogue?: boolean;
 }) => call<MusicApps>('/api/devices/music-apps/settings', json('PUT', body));

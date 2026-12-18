@@ -16,11 +16,12 @@ import type {
   CatalogShow,
   ExtraTitle,
   Extras,
+  TitleReview,
   VideoCatalog,
 } from '../-player.types';
 
 import { remoteImage, youtubeThumb } from '../-lib/images';
-import { movieCard, showCard } from '../-lib/rails';
+import { isSelfCredit, movieCard, onceByTmdb, showCard } from '../-lib/rails';
 import { personQuery, studioCollectionsQuery } from '../-player.api';
 import { BackIcon, ChevronIcon, PlayIcon } from './icons';
 import { Art, CardRail, HScroll, styles as s } from './kit';
@@ -127,6 +128,74 @@ export function ExtrasVideos({ videos }: { videos?: Extras['videos'] }) {
         <VideoDialog videoKey={playing.key} title={playing.name} onClose={() => setPlaying(null)} />
       ) : null}
     </Section>
+  );
+}
+
+/** "2026-11-29" reads "Nov 29, 2026" */
+function reviewDate(raw?: string | null): string | null {
+  const d = raw ? new Date(`${raw.slice(0, 10)}T00:00:00`) : null;
+  return d && !Number.isNaN(d.getTime())
+    ? d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
+    : null;
+}
+
+/**
+ * tmdb's reviews: who, when, their score out of 5, the start of what they
+ * wrote. a click opens the whole review under the row.
+ */
+export function Reviews({ extras }: { extras?: Extras }) {
+  const reviews = extras?.reviews?.length ? extras.reviews : extras?.review ? [extras.review] : [];
+  const [open, setOpen] = useState<number | null>(null);
+  if (!reviews.length) return null;
+  const shown = open !== null ? reviews[open] : null;
+  return (
+    <Section title="Ratings & reviews">
+      <HScroll className={s.reviewRail}>
+        {reviews.map((r, i) => (
+          <button
+            key={`${i}-${r.author}`}
+            type="button"
+            className={s.reviewCard}
+            aria-expanded={open === i}
+            onClick={() => setOpen(open === i ? null : i)}
+            data-nav
+          >
+            <ReviewHead review={r} />
+            <span className={s.reviewText}>{r.content.replace(/\s+/g, ' ').trim()}</span>
+          </button>
+        ))}
+      </HScroll>
+      {shown ? (
+        <div className={s.reviewFull}>
+          <ReviewHead review={shown} />
+          <p>{shown.content.trim()}</p>
+          <button type="button" className={s.reviewClose} onClick={() => setOpen(null)}>
+            Close
+          </button>
+        </div>
+      ) : null}
+    </Section>
+  );
+}
+
+function ReviewHead({ review }: { review: TitleReview }) {
+  const date = reviewDate(review.created);
+  const stars = review.rating && review.rating > 0 ? (review.rating / 2).toFixed(1) : null;
+  return (
+    <span className={s.reviewHead}>
+      <span className={s.reviewAvatar} aria-hidden="true">
+        {review.avatar ? (
+          <img src={remoteImage(review.avatar, 'card') ?? undefined} alt="" loading="lazy" />
+        ) : (
+          review.author.slice(0, 1).toUpperCase()
+        )}
+      </span>
+      <span className={s.reviewWho}>
+        <span className={s.cardTitle}>{review.author}</span>
+        {date ? <span className={s.cardSub}>{date}</span> : null}
+      </span>
+      {stars ? <span className={s.reviewStars}>★ {stars}</span> : null}
+    </span>
   );
 }
 
@@ -247,8 +316,8 @@ export function Gallery({ gallery }: { gallery?: Extras['gallery'] }) {
 }
 
 /** a tmdb title as a card: yours opens its page, the rest say they aren't here */
-export function extraCard(t: ExtraTitle, owned: Map<number, number>): RailCard {
-  const libraryId = t.library_id ?? owned.get(t.tmdb_id);
+export function extraCard(t: ExtraTitle, owned: OwnedTitles): RailCard {
+  const libraryId = ownedId(owned, t);
   return {
     key: `${t.kind}:${t.tmdb_id}`,
     title: t.title,
@@ -265,11 +334,35 @@ export function extraCard(t: ExtraTitle, owned: Map<number, number>): RailCard {
   };
 }
 
-/** tmdb id -> library id, from the catalog the player already has */
-export function ownedByTmdb(items: readonly (CatalogMovie | CatalogShow)[]): Map<number, number> {
-  const map = new Map<number, number>();
-  for (const item of items) if (item.tmdb_id) map.set(item.tmdb_id, item.id);
+/** your titles by tmdb id, from the catalog the player already has. keyed by
+ *  kind too: tmdb numbers movies and shows apart, so movie 1399 and show 1399
+ *  are different titles (#2596: an unowned show read "In your library" and
+ *  opened "Show not found" because a movie you own had its number) */
+export type OwnedTitles = ReadonlyMap<string, number>;
+
+const ownedKey = (kind: string, tmdbId: number) =>
+  `${kind === 'movie' ? 'movie' : 'show'}:${tmdbId}`;
+
+export function ownedByTmdb(items: readonly (CatalogMovie | CatalogShow)[]): OwnedTitles {
+  const map = new Map<string, number>();
+  for (const item of items) {
+    if (item.tmdb_id)
+      map.set(ownedKey('episodes' in item ? 'show' : 'movie', item.tmdb_id), item.id);
+  }
   return map;
+}
+
+/** the library id of a tmdb title you own, or undefined */
+export function ownedId(
+  owned: OwnedTitles,
+  t: { kind: string; tmdb_id: number; library_id?: number | null },
+): number | undefined {
+  return t.library_id ?? owned.get(ownedKey(t.kind, t.tmdb_id));
+}
+
+/** whether you own this tmdb id as this kind */
+export function ownsTmdb(owned: OwnedTitles, kind: string, tmdbId: number): boolean {
+  return owned.has(ownedKey(kind, tmdbId));
 }
 
 /**
@@ -283,22 +376,22 @@ export function MoreLikeThis({
   selfTmdb,
 }: {
   extras?: Extras;
-  owned: Map<number, number>;
+  owned: OwnedTitles;
   fallback: (CatalogMovie | CatalogShow)[];
   selfTmdb?: number | null;
 }) {
   const picks = [...(extras?.recommendations ?? []), ...(extras?.similar ?? [])].filter(
     (t, i, all) => t.tmdb_id !== selfTmdb && all.findIndex((x) => x.tmdb_id === t.tmdb_id) === i,
   );
-  const mine = picks.filter((t) => t.library_id ?? owned.get(t.tmdb_id));
-  const seen = new Set(mine.map((t) => t.library_id ?? owned.get(t.tmdb_id)));
+  const mine = picks.filter((t) => ownedId(owned, t));
+  const seen = new Set(mine.map((t) => ownedId(owned, t)));
   const cards: RailCard[] = [
     ...mine.map((t) => extraCard(t, owned)),
     ...fallback
       .filter((x) => !seen.has(x.id))
       .map((x) => ('episode_count' in x ? showCard(x) : movieCard(x))),
   ].slice(0, 24);
-  const elsewhere = picks.filter((t) => !(t.library_id ?? owned.get(t.tmdb_id))).slice(0, 16);
+  const elsewhere = picks.filter((t) => !ownedId(owned, t)).slice(0, 16);
   return (
     <>
       {cards.length ? (
@@ -324,12 +417,12 @@ export function CollectionRail({
   selfTmdb,
 }: {
   collection?: Extras['collection'];
-  owned: Map<number, number>;
+  owned: OwnedTitles;
   selfTmdb?: number | null;
 }) {
   const items = (collection?.items ?? []).filter((t) => t.tmdb_id !== selfTmdb);
   if (!collection?.name || !items.length) return null;
-  const have = items.filter((t) => owned.get(t.tmdb_id)).length;
+  const have = items.filter((t) => ownedId(owned, t)).length;
   return (
     <div className={s.detailRail}>
       <CardRail
@@ -382,6 +475,9 @@ export function RelatedDiscoveryRails({
 
   const ownedMoviesByTmdb = useMemo(() => ownedByTmdb(catalog?.movies ?? []), [catalog?.movies]);
   const ownedShowsByTmdb = useMemo(() => ownedByTmdb(catalog?.shows ?? []), [catalog?.shows]);
+  // the page's own title by tmdb id: another library's copy of it is still this film
+  const selfTmdb =
+    (kind === 'movie' ? movieById.get(selfId)?.tmdb_id : showById.get(selfId)?.tmdb_id) ?? null;
 
   // 1. Collection Studio collections that include this title
   const collectionRails = useMemo(() => {
@@ -394,21 +490,17 @@ export function RelatedDiscoveryRails({
         return true;
       })
       .map((col) => {
-        const cards: RailCard[] = [];
-        for (const memberId of col.members) {
-          if (memberId === selfId) continue;
-          if (kind === 'movie') {
-            const mv = movieById.get(memberId);
-            if (mv) cards.push(movieCard(mv));
-          } else {
-            const sh = showById.get(memberId);
-            if (sh) cards.push(showCard(sh));
-          }
-        }
+        const members = col.members
+          .filter((memberId) => memberId !== selfId)
+          .map((memberId) => (kind === 'movie' ? movieById.get(memberId) : showById.get(memberId)))
+          .filter((t): t is CatalogMovie | CatalogShow => !!t);
+        const cards: RailCard[] = onceByTmdb(members, selfTmdb).map((t) =>
+          kind === 'movie' ? movieCard(t as CatalogMovie) : showCard(t as CatalogShow),
+        );
         return { col, cards: cards.slice(0, 24) };
       })
       .filter((entry) => entry.cards.length > 0);
-  }, [studioCols.data, kind, selfId, franchiseCollectionName, movieById, showById]);
+  }, [studioCols.data, kind, selfId, selfTmdb, franchiseCollectionName, movieById, showById]);
 
   // 2. Pick up to 3 featured people: lead director/creator + top 2 cast members
   const featuredPeople = useMemo(() => {
@@ -450,14 +542,15 @@ export function RelatedDiscoveryRails({
         const seenKeys = new Set<string>();
         const cards: RailCard[] = [];
         for (const credit of credits) {
+          // a talk show or the news, as themselves: not a role worth a row
+          if (isSelfCredit(credit.role)) continue;
+          if (credit.kind === kind && selfTmdb && credit.tmdb_id === selfTmdb) continue;
           const libId =
             credit.library_id ??
-            (credit.kind === 'movie'
-              ? ownedMoviesByTmdb.get(credit.tmdb_id)
-              : ownedShowsByTmdb.get(credit.tmdb_id));
+            ownedId(credit.kind === 'movie' ? ownedMoviesByTmdb : ownedShowsByTmdb, credit);
           if (!libId) continue;
           if (credit.kind === kind && libId === selfId) continue;
-          const key = `${credit.kind}:${libId}`;
+          const key = `${credit.kind}:${credit.tmdb_id || `lib${libId}`}`;
           if (seenKeys.has(key)) continue;
           seenKeys.add(key);
           if (credit.kind === 'movie') {
@@ -478,6 +571,7 @@ export function RelatedDiscoveryRails({
     ownedShowsByTmdb,
     kind,
     selfId,
+    selfTmdb,
     movieById,
     showById,
   ]);
@@ -488,9 +582,12 @@ export function RelatedDiscoveryRails({
     if (!label) return null;
     const needle = label.toLowerCase();
     if (kind === 'movie') {
-      const matches = (catalog?.movies ?? [])
-        .filter((m) => m.id !== selfId && m.studio?.trim().toLowerCase() === needle)
-        .sort((a, b) => (b.rating ?? 0) - (a.rating ?? 0) || (b.year ?? 0) - (a.year ?? 0))
+      const matches = onceByTmdb(
+        (catalog?.movies ?? [])
+          .filter((m) => m.id !== selfId && m.studio?.trim().toLowerCase() === needle)
+          .sort((a, b) => (b.rating ?? 0) - (a.rating ?? 0) || (b.year ?? 0) - (a.year ?? 0)),
+        selfTmdb,
+      )
         .slice(0, 18)
         .map((m) => movieCard(m));
       if (matches.length < 2) return null;
@@ -500,9 +597,12 @@ export function RelatedDiscoveryRails({
         more: { to: `/player/movies/studio/${encodeURIComponent(label)}`, label: 'See all' },
       };
     }
-    const matches = (catalog?.shows ?? [])
-      .filter((sh) => sh.id !== selfId && sh.network?.trim().toLowerCase() === needle)
-      .sort((a, b) => (b.rating ?? 0) - (a.rating ?? 0) || (b.year ?? 0) - (a.year ?? 0))
+    const matches = onceByTmdb(
+      (catalog?.shows ?? [])
+        .filter((sh) => sh.id !== selfId && sh.network?.trim().toLowerCase() === needle)
+        .sort((a, b) => (b.rating ?? 0) - (a.rating ?? 0) || (b.year ?? 0) - (a.year ?? 0)),
+      selfTmdb,
+    )
       .slice(0, 18)
       .map((sh) => showCard(sh));
     if (matches.length < 2) return null;
@@ -511,7 +611,7 @@ export function RelatedDiscoveryRails({
       cards: matches,
       more: { to: `/player/tv/network/${encodeURIComponent(label)}`, label: 'See all' },
     };
-  }, [studioOrNetwork, kind, catalog, selfId]);
+  }, [studioOrNetwork, kind, catalog, selfId, selfTmdb]);
 
   return (
     <>

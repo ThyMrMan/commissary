@@ -11,7 +11,10 @@ import { useSyncExternalStore } from 'react';
 
 import { appURL } from '@/platform/url-base';
 
+import type { Loudness } from './loudness';
 import type { PlayItem } from './types';
+
+import { loudnessFromHeaders } from './loudness';
 
 export const CROSSFADE_OPTIONS = [0, 2, 4, 6, 8, 10, 12] as const;
 export const PREFETCH_OPTIONS = [0, 3, 5, 10] as const;
@@ -126,7 +129,10 @@ const MAX_CACHED_BLOBS = 12;
 const MAX_CACHED_BYTES = 200 * 1024 * 1024;
 const MAX_TRACK_BYTES = 80 * 1024 * 1024;
 const blobCache = new Map<string, string>();
+const blobObjects = new Map<string, Blob>();
 const blobBytes = new Map<string, number>();
+/** each cached song's loudness, from its response headers */
+const blobLoudness = new Map<string, Loudness>();
 const inflight = new Set<string>();
 
 function cachedBytes(): number {
@@ -140,7 +146,9 @@ function evictOldest() {
   if (oldestKey === undefined) return false;
   const oldestUrl = blobCache.get(oldestKey);
   blobCache.delete(oldestKey);
+  blobObjects.delete(oldestKey);
   blobBytes.delete(oldestKey);
+  blobLoudness.delete(oldestKey);
   if (oldestUrl) URL.revokeObjectURL(oldestUrl);
   return true;
 }
@@ -160,24 +168,71 @@ export function getCachedTrackBlobUrl(trackId: string): string | null {
   return hit;
 }
 
+/** Pre-cached Blob object for Web Audio gapless decoding (same LRU budget as blobCache). */
+export function getCachedTrackBlob(trackId: string): Blob | null {
+  return blobObjects.get(trackId) ?? null;
+}
+
+/** a pre-cached song's loudness, when its bytes brought it */
+export function getCachedTrackLoudness(trackId: string): Loudness | null {
+  return blobLoudness.get(trackId) ?? null;
+}
+
+/**
+ * a song's bytes as a browser plays them: one it can't (alac, aiff, wma)
+ * comes converted (the server converts it once and keeps it)
+ */
+export function browserTrackUrl(id: string): string {
+  return appURL(`/api/player/stream/track/${encodeURIComponent(id)}?convert=1`);
+}
+
+const warmed = new Set<string>();
+
+/**
+ * nothing fetched ahead (pre-cache off, or saving data): still ask the
+ * server to get the next song ready, so one it has to convert starts at
+ * once. a HEAD: the server converts it if it must, no bytes come back
+ */
+function warmNext(items: readonly PlayItem[], currentIndex: number) {
+  const next = items[currentIndex + 1];
+  if (!next || next.type !== 'track' || warmed.has(next.id)) return;
+  if (warmed.size > 500) warmed.clear();
+  warmed.add(next.id);
+  void fetch(browserTrackUrl(next.id), { method: 'HEAD', credentials: 'same-origin' }).catch(
+    () => undefined,
+  );
+}
+
 export function prefetchUpcomingTracks(items: readonly PlayItem[], currentIndex: number) {
   if (typeof window === 'undefined' || typeof fetch !== 'function') return;
   const count = getPrefetchCount();
-  if (count <= 0 || currentIndex < 0 || savingData()) return;
+  if (currentIndex < 0) return;
+  if (count <= 0 || savingData()) {
+    warmNext(items, currentIndex);
+    return;
+  }
   const upcoming = items
     .slice(currentIndex + 1, currentIndex + 1 + count)
     .filter((it) => it.type === 'track' && !blobCache.has(it.id) && !inflight.has(it.id));
 
   for (const track of upcoming) {
     inflight.add(track.id);
-    const url = appURL(`/api/player/stream/track/${encodeURIComponent(track.id)}`);
+    // converted when a browser can't play the file: the blob must be something it plays
+    const url = browserTrackUrl(track.id);
+    let loud: Loudness | null = null;
     void fetch(url, { credentials: 'same-origin' })
-      .then((res) => (res.ok ? res.blob() : null))
+      .then((res) => {
+        if (!res.ok) return null;
+        loud = loudnessFromHeaders(res.headers);
+        return res.blob();
+      })
       .then((blob) => {
         if (!blob || blob.size > MAX_TRACK_BYTES) return;
         const objectUrl = URL.createObjectURL(blob);
         blobCache.set(track.id, objectUrl);
+        blobObjects.set(track.id, blob);
         blobBytes.set(track.id, blob.size);
+        if (loud) blobLoudness.set(track.id, loud);
         while (
           (blobCache.size > MAX_CACHED_BLOBS || cachedBytes() > MAX_CACHED_BYTES) &&
           evictOldest()
@@ -195,42 +250,73 @@ export function prefetchUpcomingTracks(items: readonly PlayItem[], currentIndex:
  * smoothly crossfades out (equal-power cosine curve) while ramping the primary
  * incoming deck in (equal-power sine curve).
  */
+export interface CrossfadeLevels {
+  /** the outgoing song's levelling (linear): its tail keeps the level it played at */
+  outLevel?: number;
+  /** level the outgoing copy through web audio (a boost); null: it can't be */
+  levelOut?: (el: HTMLMediaElement, linear: number) => (() => void) | null;
+  /** the incoming element's full volume, read as it fades in (it may change mid-fade) */
+  inVolume?: () => number;
+  /** DJ mode tempo ease: starts incoming deck at this playbackRate (0.94..1.06) and eases to 1.0 */
+  tempoRatio?: number;
+}
+
 export function startEqualPowerCrossfade(
   primaryEl: HTMLMediaElement,
   durationSec: number,
   targetVolume: number,
+  levels: CrossfadeLevels = {},
 ): () => void {
   if (typeof document === 'undefined' || durationSec <= 0) return () => undefined;
   const clampedVol = Math.max(0, Math.min(1, targetVolume));
+  const outLevel = levels.outLevel ?? 1;
   const outEl = document.createElement('audio');
   outEl.src = primaryEl.currentSrc || primaryEl.src;
   outEl.currentTime = primaryEl.currentTime;
   outEl.playbackRate = primaryEl.playbackRate;
-  outEl.volume = clampedVol;
+  // the tail plays at the level the song had: turned down on the element,
+  // turned up through web audio when it can be
+  const unwire = outLevel > 1 ? (levels.levelOut?.(outEl, outLevel) ?? null) : null;
+  const outVol = clampedVol * (unwire ? 1 : Math.min(1, outLevel));
+  outEl.volume = outVol;
   void outEl.play().catch(() => undefined);
+  const inVolume = () => Math.max(0, Math.min(1, levels.inVolume?.() ?? clampedVol));
 
   primaryEl.volume = 0;
+  const startTempo =
+    levels.tempoRatio && Math.abs(levels.tempoRatio - 1) > 0.001
+      ? Math.max(0.94, Math.min(1.06, levels.tempoRatio))
+      : 1;
+  if (startTempo !== 1) {
+    primaryEl.playbackRate = startTempo;
+  }
   const startedAt = Date.now();
   const totalMs = Math.max(400, durationSec * 1000);
+  const release = () => {
+    outEl.pause();
+    outEl.removeAttribute('src');
+    outEl.load();
+    unwire?.();
+    if (startTempo !== 1) primaryEl.playbackRate = 1;
+  };
   const timer = window.setInterval(() => {
     const t = Math.min(1, (Date.now() - startedAt) / totalMs);
     const outGain = Math.cos((t * Math.PI) / 2);
     const inGain = Math.sin((t * Math.PI) / 2);
-    outEl.volume = Math.max(0, Math.min(1, outGain * clampedVol));
-    primaryEl.volume = Math.max(0, Math.min(1, inGain * clampedVol));
+    outEl.volume = Math.max(0, Math.min(1, outGain * outVol));
+    primaryEl.volume = Math.max(0, Math.min(1, inGain * inVolume()));
+    if (startTempo !== 1) {
+      primaryEl.playbackRate = startTempo + (1 - startTempo) * t;
+    }
     if (t >= 1) {
       window.clearInterval(timer);
-      outEl.pause();
-      outEl.removeAttribute('src');
-      outEl.load();
+      release();
     }
   }, 50);
 
   return () => {
     window.clearInterval(timer);
-    outEl.pause();
-    outEl.removeAttribute('src');
-    outEl.load();
-    primaryEl.volume = clampedVol;
+    release();
+    primaryEl.volume = inVolume();
   };
 }

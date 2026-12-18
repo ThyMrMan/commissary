@@ -15,9 +15,9 @@
     z-index: 9999;
     width: 44px;
     height: 44px;
-    background: rgba(20, 20, 20, 0.9);
+    background: rgba(var(--n20-rgb), 0.9);
     backdrop-filter: blur(20px);
-    border: 1px solid var(--white-a15);
+    border: 1px solid var(--line-a15);
     border-radius: var(--radius-lg);
     cursor: pointer;
     flex-direction: column;
@@ -31,7 +31,7 @@
     display: block;
     width: 20px;
     height: 2px;
-    background: #fff;
+    background: var(--elev-a100);
     border-radius: 2px;
     transition: transform var(--dur-slow) ease, opacity var(--dur-slow) ease;
 }
@@ -968,7 +968,7 @@
     .artist-hero-right {
         width: 100%;
         border-left: none;
-        border-top: 1px solid var(--white-a06);
+        border-top: 1px solid var(--line-a06);
         padding-top: 12px;
     }
 
@@ -1078,7 +1078,7 @@
         right: 16px;
         height: auto;
         border-radius: var(--radius-xl);
-        border: 1px solid var(--white-a10);
+        border: 1px solid var(--line-a10);
     }
 
     /* --- Phase 7: Settings --- */
@@ -1130,10 +1130,6 @@
         padding: 8px;
         align-items: flex-start;
         overflow-y: auto;
-    }
-
-    .version-modal {
-        width: 95vw;
     }
 
     .add-to-wishlist-modal {
@@ -1632,8 +1628,11 @@
        People (switches, checkboxes and pills sized by its CSS module), and the
        Settings page's new parts ([data-ui]), sized by theirs. The /player app
        sizes every control of its own for touch ([data-player-root]); the
-       floor turned its carousel dots into fat pills. */
-    button:not(.watchlist-card-remove):not(.wishlist-delete-btn):not(.wishlist-delete-album-btn):not(.wishlist-delete-btn-small):not(.wishlist-back-btn):not(.alphabet-btn):not(.filter-btn):not(.playlist-modal-close):not(.mm-close):not(.notif-bell-btn):not(.helper-float-btn):not(.hero-indicator):not(.discover-blacklist-btn):not(.tool-help-button):not(.vst-half):not([data-import-page-result-row]):not([data-import-page-inline-action]):not([data-import-page-pill]):not(.modal-track-play-btn):not(.cancel-track-btn):not(.dash-qs-swatch):not(.watchlist-filter-btn):not(.play-button):not(.stop-button):not(.mini-nav-btn):not(.mini-toggle-btn):not(.expand-hint):not(.sync-tab-button):not(.sync-tab-close):not(.automx-dot):not(.automx-pill):not([data-stats-mark]):not([data-library-v2] button):not(.notif-panel button):not(.notif-history-modal button):not(.toast-compact button):not([data-server-activity] button):not([data-people] button):not([data-ui] button):not([data-player-root] button) {
+       floor turned its carousel dots into fat pills. A button that sizes
+       itself says so with data-own-size: the setup checklist's round ticks
+       and the episode list's view buttons went oval and spilled out of
+       their track (#2569). */
+    button:not(.watchlist-card-remove):not(.wishlist-delete-btn):not(.wishlist-delete-album-btn):not(.wishlist-delete-btn-small):not(.wishlist-back-btn):not(.alphabet-btn):not(.filter-btn):not(.playlist-modal-close):not(.mm-close):not(.notif-bell-btn):not(.helper-float-btn):not(.hero-indicator):not(.discover-blacklist-btn):not(.tool-help-button):not(.vst-half):not([data-import-page-result-row]):not([data-import-page-inline-action]):not([data-import-page-pill]):not(.modal-track-play-btn):not(.cancel-track-btn):not(.dash-qs-swatch):not(.watchlist-filter-btn):not(.play-button):not(.stop-button):not(.mini-nav-btn):not(.mini-toggle-btn):not(.expand-hint):not(.sync-tab-button):not(.sync-tab-close):not(.automx-dot):not(.automx-pill):not([data-stats-mark]):not([data-library-v2] button):not(.notif-panel button):not(.notif-history-modal button):not(.toast-compact button):not([data-server-activity] button):not([data-people] button):not([data-ui] button):not([data-player-root] button):not([data-own-size]) {
         min-height: 38px;
     }
 
@@ -2225,7 +2224,7 @@
     /* no hover on a phone: the play overlay is always there, quietly */
     .enhanced-album-play-btn {
         opacity: 1;
-        background: var(--black-a35);
+        background: var(--well-a35);
     }
     .enhanced-album-title {
         font-size: 14px;
@@ -2309,9 +2308,9 @@
         bottom: 0;
         left: 0;
         right: 0;
-        background: rgba(20, 20, 20, 0.98);
+        background: rgba(var(--n20-rgb), 0.98);
         backdrop-filter: blur(20px);
-        border-top: 1px solid var(--white-a10);
+        border-top: 1px solid var(--line-a10);
         border-radius: 16px 16px 0 0;
         padding: 16px;
         z-index: 10001;
@@ -2323,9 +2322,9 @@
     .enhanced-mobile-actions-popover .popover-title {
         font-size: 13px;
         font-weight: 600;
-        color: var(--white-a50);
+        color: var(--fg-a50);
         padding: 0 4px 8px;
-        border-bottom: 1px solid var(--white-a06);
+        border-bottom: 1px solid var(--line-a06);
         margin-bottom: 4px;
         overflow: hidden;
         text-overflow: ellipsis;
@@ -2340,13 +2339,13 @@
         background: none;
         border: none;
         border-radius: var(--radius-control);
-        color: var(--white-a85);
+        color: var(--fg-a85);
         font-size: 14px;
         cursor: pointer;
         transition: background var(--dur-fast);
     }
     .enhanced-mobile-actions-popover button:active {
-        background: var(--white-a08);
+        background: var(--elev-a08);
     }
     .enhanced-mobile-actions-popover button .popover-icon {
         font-size: 16px;
@@ -2357,8 +2356,8 @@
         color: rgba(255, 80, 80, 0.8);
     }
     .enhanced-mobile-actions-popover button.popover-cancel {
-        color: var(--white-a40);
-        border-top: 1px solid var(--white-a06);
+        color: var(--fg-a40);
+        border-top: 1px solid var(--line-a06);
         margin-top: 4px;
     }
     .mobile-popover-overlay {
@@ -2511,7 +2510,7 @@
 
     .builder-sidebar {
         border-right: none;
-        border-bottom: 1px solid var(--white-a06);
+        border-bottom: 1px solid var(--line-a06);
     }
 
     .builder-canvas {
@@ -3004,7 +3003,7 @@
         align-items: center;
         gap: 10px;
         padding: 8px 6px;
-        border-bottom: 1px solid var(--white-a05);
+        border-bottom: 1px solid var(--line-a05);
     }
     .enhanced-track-table td,
     .enhanced-track-table th {
@@ -3022,7 +3021,7 @@
     }
     /* no hover on a phone, so the play glyph cannot stay dim */
     .enhanced-track-table .enhanced-play-btn:not(:disabled) {
-        color: var(--white-a75);
+        color: var(--fg-a75);
     }
     .enhanced-track-table .col-title {
         flex: 1 1 auto;
@@ -3330,8 +3329,8 @@ html.download-modal-open body {
     .download-missing-modal-content .download-tracks-table thead tr {
         display: flex;
         align-items: center;
-        background: linear-gradient(180deg, rgba(28,28,28,0.95), rgba(22,22,22,0.95));
-        border-bottom: 1px solid var(--white-a08);
+        background: linear-gradient(180deg, rgba(var(--n28-rgb), 0.95), rgba(var(--n22-rgb), 0.95));
+        border-bottom: 1px solid var(--line-a08);
     }
     .download-missing-modal-content .download-tracks-table thead th {
         display: none;
@@ -3355,7 +3354,7 @@ html.download-modal-open body {
         column-gap: 10px;
         row-gap: 3px;
         padding: 10px 12px 10px 4px;
-        border-bottom: 1px solid rgba(255, 255, 255, 0.045);
+        border-bottom: 1px solid var(--line-a045);
     }
     .download-missing-modal-content .download-tracks-table tbody tr:last-child {
         border-bottom: none;
@@ -3911,7 +3910,7 @@ body:has(.artist-map-container) #gsearch-bar {
         width: auto;
         max-height: 40%;
         border-right: 0;
-        border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+        border-bottom: 1px solid var(--line-a06);
     }
     .auto-sync-sidebar-title {
         padding: 10px 16px 6px;
@@ -3966,7 +3965,7 @@ body:has(.artist-map-container) #gsearch-bar {
         gap: 8px;
         padding: 0 2px 6px;
         border-right: 0;
-        border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+        border-bottom: 1px solid var(--line-a07);
     }
     .auto-sync-modal .auto-sync-lane.filled .auto-sync-lane-badge b {
         font-size: 16px;
@@ -4158,7 +4157,7 @@ body:has(.artist-map-container) #gsearch-bar {
         max-height: 38%;
         min-height: 0;
         border-right: 0;
-        border-bottom: 1px solid var(--white-a06);
+        border-bottom: 1px solid var(--line-a06);
     }
     .artmap-genre-sidebar-list {
         flex: 1 1 auto;
@@ -4450,6 +4449,9 @@ body:has(.artist-map-container) #gsearch-bar {
         position: sticky;
         bottom: 0;
         z-index: 2;
+        flex-direction: column;
+        align-items: stretch;
+        padding: 14px 16px;
     }
     /* #2181: the detail as a page keeps the hamburger (style.css), so its
        hero starts below it: top 16 + 44 tall + 16 */
@@ -4507,11 +4509,6 @@ body:has(.artist-map-container) #gsearch-bar {
        of sizing to their text and pushing each other off-screen.
        flex-basis 30% (not 0) on the bare buttons: a 0-basis button
        would share a line with a 100%-basis wrap and end up 0px wide. */
-    .mm-actions {
-        flex-direction: column;
-        align-items: stretch;
-        padding: 14px 16px;
-    }
     .mm-actions-right {
         flex-wrap: wrap;
     }

@@ -10,6 +10,7 @@ import {
   QUARANTINE_PAGE_SIZE,
   cancelBatch,
   cancelTask,
+  cancelWaiting,
   clearCompleted,
   downloadBatchNext,
   downloadTaskNext,
@@ -18,7 +19,7 @@ import {
   setDeletedRetention,
 } from '../-adl.api';
 import { batchSummary, isTerminalPhase } from '../-adl.batch';
-import { verificationHistoryId, unverifiedKey } from '../-adl.helpers';
+import { quarantineKinds, verificationHistoryId, unverifiedKey } from '../-adl.helpers';
 import { useAdlDownloads } from '../-adl.use-downloads';
 import { groupQuarantine, useAdlVerification } from '../-adl.use-verification';
 import {
@@ -27,6 +28,7 @@ import {
   cleanOrphans,
   clearAllQuarantine,
   deleteAllUnverified,
+  deleteQuarantineKind,
   emptyDeletedBin,
   purgeDeletedEntry,
   restoreAllDeleted,
@@ -79,6 +81,7 @@ export function ActiveDownloadsPage() {
   const [checkedUnverified, setCheckedUnverified] = useState<ReadonlySet<string>>(new Set());
   const [unverifiedRenderLimit, setUnverifiedRenderLimit] = useState(UNVERIFIED_RENDER_STEP);
   const approveAllBusyRef = useRef(false);
+  const deleteKindBusyRef = useRef(false);
 
   // The downloads poll drives the quarantine refresh on its 7th tick, so the
   // review queue picks up entries created mid-batch without a click.
@@ -147,6 +150,19 @@ export function ActiveDownloadsPage() {
 
   const onCancelRow = useCallback(
     async (dl: AdlDownload) => {
+      if (dl.waiting) {
+        // a track waiting for a cooled source has no batch (#2414)
+        try {
+          const data = await cancelWaiting(dl.waiting.id);
+          if (data.success) {
+            toast(`"${dl.title || 'Track'}" is no longer waiting`, 'info');
+            refresh();
+          } else toast(data.error || 'Cancel failed', 'error');
+        } catch {
+          toast('Cancel request failed', 'error');
+        }
+        return;
+      }
       if (!dl.playlist_id || dl.track_index === undefined || dl.track_index === null) {
         toast('Cannot cancel — missing task coordinates', 'error');
         return;
@@ -481,6 +497,27 @@ export function ActiveDownloadsPage() {
                     ? groupQuarantine(verification.state.quarantine).length
                     : null
               }
+              quarantineKinds={quarantineKinds(verification.state.quarantine).map(
+                // a partial list would understate: the confirm counts the whole one
+                ({ kind, count }) => ({ kind, count: quarantineHasMore ? null : count }),
+              )}
+              onQuarantineDeleteKind={async (kind) => {
+                if (deleteKindBusyRef.current) return;
+                deleteKindBusyRef.current = true;
+                try {
+                  const { entries: all, complete } = await verification.loadAllQuarantine();
+                  if (!complete) {
+                    toast(
+                      "Couldn't load the full quarantine list, nothing was deleted. Try again in a moment.",
+                      'error',
+                    );
+                    return;
+                  }
+                  await deleteQuarantineKind(kind, all, refreshQuarantine);
+                } finally {
+                  deleteKindBusyRef.current = false;
+                }
+              }}
               onSubView={verification.setSubView}
               onApproveAll={() =>
                 void approveAllUnverified(reviewableHistoryIds(state.downloads), refresh)

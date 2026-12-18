@@ -15,6 +15,10 @@ Type an artist, album, or track name and results appear in a categorized dropdow
 
 With nothing typed, the page offers browse tiles (Top trending, New releases and six genres). They show what's charting on Deezer right now (its public charts, no account needed, refreshed every few hours), with a genre tile blending its Deezer genres. When Deezer is off, unreachable or has nothing for a tile (Ambient has no Deezer genre), the tile falls back to what your own metadata sources know. Everything opens in the normal result cards, so preview and download work the same.
 
+## Paste a link
+
+Paste a Spotify, Apple Music, Deezer or MusicBrainz link (or a MusicBrainz id) into the search box and SoulSync opens that exact song, album or artist on its own service. A **song.link** or **album.link** link works too: SoulSync opens that page once, reads which song or album it is, and opens it on Spotify, Apple Music or Deezer, whichever you have set up. Only the pasted link is opened, and what it says is kept for an hour.
+
 ## Result categories
 
 - **In Your Library** — matches already in your collection, marked with ownership badges
@@ -28,7 +32,7 @@ With nothing typed, the page offers browse tiles (Top trending, New releases and
 - Click an **artist** to open their full discography, with download buttons on every release
 - Click an **album** to open the download modal with per-track selection
 - Click a **track** to open the download modal for that specific song
-- **Preview tracks** — the play button on track results streams a short preview from your download source before you commit to a download
+- **Play tracks** — the play button on a track result (the whole number column, on browse tiles too, always shown on a touch screen) plays your library copy when you have it, otherwise streams it from **Settings > Downloads > Stream and preview source** before you commit to a download. Clicking the rest of the row opens the download window
 - **Mode tabs** — switch what you search with the tabs above the results: **Catalog** (metadata search), **Videos**, or **Files** (raw file search). Within Catalog, pick the metadata source from the **Search with** dropdown (Spotify, iTunes, Deezer, and more). Each source has its own catalog, so a track missing on one may appear on another
 - **All sources** — the first entry in **Search with** asks every source you have set up at the same moment and shows one list. Results appear as each source answers, and a line above them says who has answered and who is still searching. The same artist, album or track found on several sources is shown once, with a small logo for each source that has it; it opens from your primary source when that source has it. What several sources agree on is listed first. Two releases only share a card when artist, title, kind (album against single or EP), year and length all line up, so a remaster, a deluxe edition or a remix keeps its own card. It is never the default: pick it when one source comes up short
 
@@ -81,12 +85,26 @@ SoulSync downloads from multiple sources. Connect each source and set their try-
 | **Usenet** | Full releases via your Usenet client and Prowlarr indexers | Fast, complete releases |
 | **Hybrid** | Tries your primary source first, then falls back through alternates automatically | Best overall success rate |
 
+A Torrent or Usenet hit is one whole release. Downloading it from search shows it on the Downloads page like any other download, and once your client finishes it, every song in the release is imported the same way a Soulseek download is, while the originals stay in the client for seeding. Grabbed for an album in your library, only the files that are that album's songs are imported; any other file in the release is left out, never filed under the wrong song. Each song goes in once: a release with both FLAC and MP3 copies keeps the FLAC, and songs from another album in a discography are left out (a Deluxe or Remastered tag still counts as the album). Downloaded as-is, a release lands under Artist/Album, never loose in your library: a discography lands as its albums, each under its own artist, a compilation tagged Various Artists lands under that, and CD1/Disc 2 folders stay one album. Albums that share a name (four self-titled Peter Gabriel albums) each get their own folder, named with their year. A whole-disc image with a .cue sheet is skipped (split it into tracks first), and a release of more than 300 songs is too big for as-is: grab it for an album instead, or import it from the Import page. The songs are copied out of the client, so there must be room for them on your library's drive; the client keeps seeding the originals, and Seed Rules won't remove a release while it is being copied. The download says what happened: how many songs were imported, and the reason for any that weren't. When some songs didn't make it, the row shows that as a warning, not a plain success. A Usenet job is only removed from the client (Remove Completed) when every song of it came in. A release that failed isn't retried from the Downloads page: search for it again to grab it.
+
 Torrent and Usenet search each Prowlarr indexer on its own, so one slow or broken indexer never costs you the others' results. When some indexers fail, a note above the results names them (click **Details** for each one's error), so you know the list may be missing releases.
 
 ![Downloads, Sources: the music order, Soulseek tried first, then YouTube, then Qobuz](dl-sources.jpg)
 
 > [!TIP]
 > **Hybrid mode** is recommended for most users. It tries your primary source first, then falls back through your configured priority order. Order all sources via drag-and-drop in Settings → Downloads.
+
+## Download pacing
+
+Some services watch how much an account streams. Every streaming source (Qobuz, Tidal, Deezer, HiFi, SoundCloud, YouTube) has a **Download pacing** section in its settings sheet (Settings → Downloads → Sources, the source's **Settings**): **Start at most one track every N minutes**. 0 is off, and off is the default.
+
+- A search costs nothing, and neither does a track that fails before it starts streaming. Once a stream starts, the wait stands, even if the download then fails or you cancel it.
+- **One source:** the next track waits and starts when the time is up.
+- **Hybrid:** the sources after the cooling one are tried in order. When none of them has the track, it waits for the cooling source and starts by itself when it is free. Nothing goes back to the wishlist for this.
+- **Best-quality search mode:** when the best file is on the cooling source, the track waits for it rather than taking a worse file elsewhere. A file just as good on another source is taken at once.
+- Waiting tracks start oldest first, one at a time, and keep waiting through a restart.
+- They show on the **Downloads** page as **Waiting for Qobuz, starts in 23 min**, with a cancel button. The source's sheet says **Cooling down until 14:32** and how many wait, and Settings → System → Tasks lists it under **Downloads**.
+- With pacing on for YouTube, a whole-album YouTube Music download goes track by track instead, so each start is paced.
 
 ## YouTube settings
 

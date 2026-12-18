@@ -14,7 +14,7 @@ import time
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Set
 
-from core.text.normalize import fold_dashes
+from core.text.normalize import artist_name_key
 from utils.logging_config import get_logger
 
 logger = get_logger("soulsync_client")
@@ -362,8 +362,15 @@ class SoulSyncClient(MediaServerBase):
             # prevent, just inflicted by SoulSync on itself instead of by Plex.
             # Also skips the usual hidden clutter (.Trash, .DS_Store dirs, …),
             # none of which is ever a music library.
-            _dirs[:] = [d for d in _dirs if not d.startswith('.')]
+            # a library move's copy and old folder (core/library_rules.py)
+            # are skipped by their ending too
+            _dirs[:] = [d for d in _dirs if not d.startswith('.')
+                        and not d.lower().endswith(('.soulsync-moving', '.soulsync-old'))]
             for filename in files:
+                # a dotfile is never a library track: soulsync's own work
+                # files (.name.ssync-tmp.flac) and the system's ._ junk
+                if filename.startswith('.'):
+                    continue
                 ext = os.path.splitext(filename)[1].lower()
                 if ext not in AUDIO_EXTENSIONS:
                     continue
@@ -424,8 +431,8 @@ class SoulSyncClient(MediaServerBase):
                     album_name = tags['title'] or 'Unknown Album'
 
             # #1797: alt-J with a U+2010 hyphen and with ascii is one artist; the first
-            # spelling seen stays the display name
-            a_key = fold_dashes(artist_name).lower().strip()
+            # spelling seen stays the display name. the catalogue's own key
+            a_key = artist_name_key(artist_name)
             al_key = album_name.lower().strip()
 
             if a_key not in artist_map:

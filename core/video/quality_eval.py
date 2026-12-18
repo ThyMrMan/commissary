@@ -35,18 +35,36 @@ def _as_year(v: Any):
         return None
 
 
-def tv_year_mismatch(release_year: Any, show_year: Any) -> bool:
+def _year_in_want_titles(year: int, want_title: Any) -> bool:
+    """True when ``year`` is literally part of the wanted show's own title
+    (e.g. 'Blade Runner 2099' aired 2026, '1923' aired 2022, '1883' aired 2021)."""
+    if not want_title:
+        return False
+    items = [want_title] if isinstance(want_title, str) else list(want_title)
+    pat = re.compile(r"(?<!\d)%d(?!\d)" % int(year))
+    return any(pat.search(str(t or "")) for t in items)
+
+
+def tv_year_mismatch(release_year: Any, show_year: Any, want_title: Any = None) -> bool:
     """True when a release's year says it's a DIFFERENT show than the wanted
     one ("Dark Matter (2015)" vs "Dark Matter (2024)"). a year off by one
     either way is the same show: a first-air date late in the year, a pilot,
     or a miniseries year the scene uses ("Battlestar.Galactica.2003" for the
     2004 series). unknown on either side is no judgement.
 
+    If ``release_year`` is already part of ``want_title`` (e.g. 'Blade Runner
+    2099' airing in 2026, '1923' in 2022), it is the show's own name rather
+    than a conflicting disambiguation year.
+
     callers pass the year in the release's TITLE region (title_region_year):
     that's where the scene puts a show's disambiguating year. a year after the
     SxxExx ('Natural High S03E03 2025 1080p') is the air year, not the show's."""
     py, wy = _as_year(release_year), _as_year(show_year)
-    return bool(py and wy and abs(py - wy) > 1)
+    if not (py and wy and abs(py - wy) > 1):
+        return False
+    if _year_in_want_titles(py, want_title):
+        return False
+    return True
 
 
 def resolution_rank(res: Any) -> int:
@@ -247,6 +265,15 @@ def _wanted_names(want_title) -> str:
     return "%s +%d more" % (names[:4], len(names) - 4)
 
 
+def names_other_title(parsed, want_title, want_year=None) -> bool:
+    """the release confidently names some other film or show. one test for
+    the title gate and for what manual search leaves out (#2399)"""
+    if not want_title:
+        return False
+    from core.video.release_parse import titles_match
+    return not titles_match((parsed or {}).get("title"), want_title, want_year)
+
+
 def _scope_ok(parsed, scope, want_season, want_episode, want_year=None, want_title=None,
               want_date=None, want_absolute=None, want_alt=None):
     from core.video.release_parse import title_region_year
@@ -259,7 +286,7 @@ def _scope_ok(parsed, scope, want_season, want_episode, want_year=None, want_tit
     # Title gate first — applies to every scope. Rejects a confident title mismatch;
     # an unknown/unisolable title passes through to the scope/year checks below.
     if want_title:
-        from core.video.release_parse import extract_title, titles_match
+        from core.video.release_parse import extract_title
         # Commissary: an arc's releases extend the show's title with the arc's
         # name ('Bleach - Sennen Kessen Hen - 48'), which reads as another show.
         # The episode branch judges them; the arc's other episodes are the right
@@ -267,7 +294,7 @@ def _scope_ok(parsed, scope, want_season, want_episode, want_year=None, want_tit
         from core.commissary import release_titles as _rt
         _arc = scope == "episode" and _rt.arc_episode_match(
             parsed.get("title"), want_title, want_episode)
-        if not _arc and not titles_match(parsed.get("title"), want_title, want_year):
+        if not _arc and names_other_title(parsed, want_title, want_year):
             if scope == "episode" and _rt.arc_episode_number(
                     parsed.get("title"), want_title) is not None:
                 return None, "Wrong episode"
@@ -346,7 +373,7 @@ def _scope_ok(parsed, scope, want_season, want_episode, want_year=None, want_tit
         # because TV scene releases usually omit it. Skipped when the match came via
         # air date (the year token there is the air date itself, not disambiguation).
         show_year = title_region_year(parsed.get("title"))
-        if tv_year_mismatch(show_year, want_year):
+        if tv_year_mismatch(show_year, want_year, want_title=want_title):
             return None, "Wrong year (%s — wanted %s)" % (show_year, _as_year(want_year))
         return None, None
     if scope == "season":
@@ -357,7 +384,7 @@ def _scope_ok(parsed, scope, want_season, want_episode, want_year=None, want_tit
         # Same show-identity gate as episodes: a year-tagged pack for the wrong
         # show's season must not satisfy this show's season search.
         show_year = title_region_year(parsed.get("title"))
-        if tv_year_mismatch(show_year, want_year):
+        if tv_year_mismatch(show_year, want_year, want_title=want_title):
             return None, "Wrong year (%s — wanted %s)" % (show_year, _as_year(want_year))
         return None, None
     if scope == "series":
@@ -365,7 +392,7 @@ def _scope_ok(parsed, scope, want_season, want_episode, want_year=None, want_tit
             return None, "Not a complete-series pack"
         # Same show-identity gate: a year-tagged complete pack for the wrong show.
         show_year = title_region_year(parsed.get("title"))
-        if tv_year_mismatch(show_year, want_year):
+        if tv_year_mismatch(show_year, want_year, want_title=want_title):
             return None, "Wrong year (%s — wanted %s)" % (show_year, _as_year(want_year))
         return None, None
     return None, None
@@ -373,7 +400,8 @@ def _scope_ok(parsed, scope, want_season, want_episode, want_year=None, want_tit
 
 def evaluate_release(parsed, profile, *, scope="movie", want_season=None,
                      want_episode=None, size_gb=None, want_year=None, want_title=None,
-                     want_date=None, want_absolute=None, seeders=None, want_alt=None) -> dict:
+                     want_date=None, want_absolute=None, seeders=None, want_alt=None,
+                     pack_episode_count=None) -> dict:
     """Judge a parsed search hit against the quality profile + the search scope.
 
     Returns ``{accepted, score, rejected, tier, quality_label}`` — ``accepted`` False
@@ -428,6 +456,10 @@ def evaluate_release(parsed, profile, *, scope="movie", want_season=None,
     # 3b) audio language (dubbed / MULTI). require skips a release that names
     # only other languages; no tag reads as english (see _language_hit)
     lang_hit = _language_hit(parsed, profile)
+    # #2556: the original audio with full subtitles in your language is an
+    # acceptable fallback when the profile says so; it ranks below a match
+    if lang_hit is False and _subtitle_fallback(parsed, profile):
+        lang_hit = "fallback"
     if not rejected and lang_hit is False and profile.get("audio_language_mode") == "require":
         want = "/".join(c.upper() for c in profile.get("audio_languages") or [])
         tagged = parsed.get("languages") or []
@@ -457,11 +489,23 @@ def evaluate_release(parsed, profile, *, scope="movie", want_season=None,
             rejected = ("No seeders — nobody is sharing this" if have <= 0 else
                         "Only %d seeder(s) — your floor is %d" % (have, floor))
 
-    # 5) size guard (movie/episode only — packs are legitimately large)
+    # 5) size guard (movie, episode, and season pack total + average episode caps: #2345)
     if not rejected and size_gb:
-        cap = profile.get("max_movie_gb") if scope == "movie" else (profile.get("max_episode_gb") if scope == "episode" else 0)
-        if cap and size_gb > cap:
-            rejected = "Over your " + str(cap) + " GB size cap"
+        if scope == "season":
+            pack_cap = profile.get("max_season_pack_gb") or 0
+            ep_avg_cap = profile.get("max_season_pack_episode_gb") or 0
+            if pack_cap and float(size_gb) > float(pack_cap):
+                rejected = "Over your %s GB season pack size cap" % _gb(pack_cap)
+            elif ep_avg_cap:
+                ep_cnt = max(1, int(pack_episode_count or 10))
+                avg_gb = float(size_gb) / ep_cnt
+                if avg_gb > float(ep_avg_cap):
+                    rejected = "Over your %s GB average episode size cap (%s GB/ep)" % (
+                        _gb(ep_avg_cap), _gb(avg_gb))
+        else:
+            cap = profile.get("max_movie_gb") if scope == "movie" else (profile.get("max_episode_gb") if scope == "episode" else 0)
+            if cap and size_gb > cap:
+                rejected = "Over your " + str(cap) + " GB size cap"
 
     # score (higher = better). three groups, compared in this order and never
     # summed across (#2033): quality (the ladder tier + the profile's own
@@ -486,24 +530,32 @@ def evaluate_release(parsed, profile, *, scope="movie", want_season=None,
     want_audio = profile.get("prefer_audio")
     if want_audio in _AUDIO_PREF and parsed.get("audio") in _AUDIO_PREF[want_audio]:
         _add("quality", "Preferred audio (%s)" % str(parsed.get("audio")).upper(), 30)
-    if lang_hit:
-        _add("quality", _language_label(parsed, profile), 150)  # the audio you asked for beats a resolution step
+    if lang_hit is True:
+        # the audio you asked for beats a resolution step; with language first
+        # (#2556) it beats the whole ladder
+        _add("quality", _language_label(parsed, profile), 5000 if profile.get("language_first") else 150)
+    elif lang_hit == "fallback":
+        _add("quality", "Original audio with %s subtitles (fallback)"
+             % _lang_names([profile.get("fallback_subtitle_language") or "en"]), 50)
+    elif lang_hit == "unknown":
+        _add("tiebreak", "Audio language unknown, checked after download", 0)
     if parsed.get("audio") in ("atmos", "truehd", "dts-hd"):
         _add("tiebreak", "Lossless / object audio (%s)" % str(parsed.get("audio")).upper(), 15)
 
     # preferred size: a tie-break only, closer to the target ranks higher.
-    # movie/episode only, packs are cumulative (#2033)
+    # for season packs, compare average GB/episode against preferred_episode_gb (#2345)
     size_fit = 0
-    pref = _preferred_gb(profile, scope)
+    pref = _preferred_gb(profile, "episode" if scope == "season" else scope)
     if pref and size_gb:
         try:
-            dist = abs(float(size_gb) - pref)
+            eff_gb = float(size_gb) / max(1, int(pack_episode_count or 10)) if scope == "season" else float(size_gb)
+            dist = abs(eff_gb - pref)
         except (TypeError, ValueError):
             dist = None
         if dist is not None:
             size_fit = -int(round(dist * 1000))
             _add("tiebreak", "%s GB is %s GB from your %s GB preferred size" % (
-                _gb(size_gb), _gb(dist), _gb(pref)), 0)
+                _gb(eff_gb), _gb(dist), _gb(pref)), 0)
 
     quality = sum(b["points"] for b in breakdown if b["group"] == "quality")
     tiebreak = sum(b["points"] for b in breakdown if b["group"] == "tiebreak")
@@ -582,12 +634,27 @@ def _language_hit(parsed, profile):
     wanted = set(profile.get("audio_languages") or [])
     if mode not in ("prefer", "require") or not wanted:
         return None
-    if parsed.get("multi"):
-        return True
     tagged = set(parsed.get("languages") or [])
+    if wanted & tagged:
+        return True
+    if parsed.get("multi"):
+        # #2556: a MULTI tag doesn't say which tracks: 'unknown' leaves it to
+        # the check after download
+        return "unknown" if profile.get("multi_audio") == "unknown" else True
     if not tagged:
+        if profile.get("untagged_audio") == "unknown":
+            return "unknown"
         return "en" in wanted
-    return bool(wanted & tagged)
+    return False
+
+
+def _subtitle_fallback(parsed, profile) -> bool:
+    """the release names full subtitles in the profile's fallback language,
+    and the profile takes the original audio with them (#2556)"""
+    if not profile.get("audio_fallback"):
+        return False
+    lang = str(profile.get("fallback_subtitle_language") or "en").lower()
+    return lang in {str(c).lower() for c in parsed.get("subs") or []}
 
 
 def _infer_resolution(scope, size_gb):

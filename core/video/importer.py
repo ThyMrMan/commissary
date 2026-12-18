@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shutil
+import threading
 import uuid
 from typing import Any, Callable
 
@@ -146,6 +147,7 @@ def _ctx(dl: dict) -> dict:
         "video_title": sc.get("video_title"),
         "published_at": sc.get("published_at"),
         "youtube_id": sc.get("youtube_id"),
+        "picked_by_user": bool(sc.get("picked_by_user")),
         # the scene (TVDB) numbering, when it differs (core/video/numbering.py)
         "alt_season": sc.get("alt_season"),
         "alt_episode": sc.get("alt_episode"),
@@ -340,7 +342,9 @@ def plan_import(dl: dict, src_path: str, *, list_dir: Callable, probe: dict | No
                 absolute_of: Callable[[Any, Any], Any] | None = None,
                 series_type: str | None = None,
                 want_titles: Any = None,
-                identity: dict | None = None) -> dict:
+                identity: dict | None = None,
+                language_profile: dict | None = None,
+                subtitle_fetch_languages: Any = ()) -> dict:
     """Decide what to do with a finished download. Returns one of:
 
       {"action": "import",  "dest": {...}, "quality_label": str}
@@ -409,7 +413,7 @@ def plan_import(dl: dict, src_path: str, *, list_dir: Callable, probe: dict | No
             return _reject("Looks like a sample, not the feature", bad_release=True)
         if scope not in ("movie", "episode", "youtube"):
             return _reject("Season/complete packs need manual import")
-        if scope in ("movie", "episode"):
+        if scope in ("movie", "episode") and not ctx.get("picked_by_user"):
             other = _names_other_title(dl, name, probe, want_titles)
             if other:
                 return _reject("This is %s, not %s" % (other, ctx.get("title") or "this title"),
@@ -422,11 +426,15 @@ def plan_import(dl: dict, src_path: str, *, list_dir: Callable, probe: dict | No
             # it spans; a date-named daily file matches on the episode's air date.
             if parsed.get("episode") is not None:
                 span_end = parsed.get("episode_end") or parsed.get("episode")
-                numbering_ok = (parsed.get("season") == ctx.get("season")
+                season_ok = (parsed.get("season") is None
+                             or parsed.get("season") == ctx.get("season"))
+                numbering_ok = (season_ok
                                 and parsed.get("episode") <= ctx.get("episode") <= span_end)
                 from core.video.numbering import ctx_alt
                 alt = ctx_alt(ctx)
-                alt_ok = bool(alt and parsed.get("season") == alt[0]
+                alt_season_ok = bool(alt and (parsed.get("season") is None
+                                              or parsed.get("season") == alt[0]))
+                alt_ok = bool(alt_season_ok
                               and parsed.get("episode") <= alt[1] <= span_end)
                 if alt and len(alt) > 2 and alt[2]:
                     # the wished number is another episode in the scene's
@@ -458,7 +466,8 @@ def plan_import(dl: dict, src_path: str, *, list_dir: Callable, probe: dict | No
                     from core.video.release_parse import title_region_year
                     want_year = _as_int(ctx.get("year"))
                     rel_year = title_region_year(parsed.get("title"))
-                    if tv_year_mismatch(rel_year, want_year):
+                    if tv_year_mismatch(rel_year, want_year,
+                                        want_title=want_titles or ctx.get("title")):
                         return _reject("Release is from %s, not %s (%s)"
                                        % (rel_year, ctx.get("title") or "this show", want_year))
     else:
@@ -478,6 +487,22 @@ def plan_import(dl: dict, src_path: str, *, list_dir: Callable, probe: dict | No
             if floor and 0 < dur < floor:
                 return _reject("Runtime is only %d min — looks like a sample/clip, not the %s"
                                % (int(dur // 60), scope), bad_release=True)
+            # #2556: the profile's language check, off the file's own tracks.
+            # a miss isn't filed: blocklisted, the wish stays, the file waits
+            # on the Import page
+            if language_profile:
+                from core.video.language_check import check as language_check
+                from core.video.language_check import sidecar_languages
+                try:
+                    beside = list_dir(os.path.dirname(src_path)) or []
+                except Exception:   # noqa: BLE001 - no listing: no sidecars
+                    beside = []
+                ok, why, _outcome = language_check(
+                    language_profile, probe,
+                    sidecars=sidecar_languages(src_path, [str(n) for n in beside]),
+                    fetch_languages=subtitle_fetch_languages or ())
+                if not ok:
+                    return _reject(why, bad_release=True)
         # Trust the FILE over the (often lying) scene name: real resolution always,
         # real codec only when the name didn't carry one.
         parsed = dict(parsed)
@@ -755,8 +780,21 @@ def run_import(dl: dict, src_path: str, *, fs: Any, prober: Callable | None = No
                 (recycle or fs.remove)(replace_path)
             except Exception:   # noqa: BLE001 - a failed pre-recycle falls through to copy error/manual import
                 pass
+        linked = False
         if move_mode:
             fs.move(src_path, dest["path"])
+        elif is_torrent and settings.get("torrent_hardlinks", True) and hasattr(fs, "link"):
+            # the library and the seeding torrent share one file on disk
+            # (radarr's hardlinks). safe because nothing writes into a library
+            # video in place: renames and moves keep the link. a link can't
+            # cross drives or every share: then it's a copy, as before.
+            try:
+                fs.link(src_path, dest["path"])
+                linked = True
+            except OSError as e:
+                logger.info("video import: couldn't hardlink %s (%s), copying it",
+                            os.path.basename(str(src_path)), e)
+                fs.copy(src_path, dest["path"])
         else:
             fs.copy(src_path, dest["path"])
         if settings.get("carry_subtitles", True):
@@ -777,6 +815,9 @@ def run_import(dl: dict, src_path: str, *, fs: Any, prober: Callable | None = No
         return {"status": "import_failed", "progress": 100.0, "error": "Import failed: " + str(e),
                 "dest_path": src_path}
 
+    if linked:
+        logger.info("video import: hardlinked %s into the library (the torrent seeds the same file)",
+                    os.path.basename(str(dest["path"])))
     patch = {"status": "completed", "progress": 100.0, "dest_path": dest["path"],
              "quality_label": plan.get("quality_label") or dl.get("quality_label"),
              # transient (underscore = stripped by update_video_download): lets the
@@ -791,6 +832,53 @@ def run_import(dl: dict, src_path: str, *, fs: Any, prober: Callable | None = No
     if not move_mode and not is_torrent:
         patch["_cleanup_source"] = src_path
     return patch
+
+
+_UMASK_LOCK = threading.Lock()
+
+
+def _current_umask() -> int:
+    """Read the process umask without racing other threads on Linux."""
+    try:
+        with open("/proc/self/status", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("Umask:"):
+                    return int(line.split(":", 1)[1].strip(), 8)
+    except OSError:
+        pass
+    with _UMASK_LOCK:
+        umask = os.umask(0o022)
+        os.umask(umask)
+        return umask
+
+
+def ensure_accessible_mode(path: str) -> None:
+    """Repair broken file permissions (such as mode 000 from a torrent client or
+    archive extractor) using the process's active UMASK so SoulSync and media
+    servers can always read imported files. Best-effort on SMB/NFS shares."""
+    if os.name == "nt":
+        return
+    try:
+        st = os.stat(path)
+        if (st.st_mode & 0o600) == 0o600:
+            return
+        umask = _current_umask()
+        want = 0o666 & ~umask
+        if (want & 0o600) != 0o600:
+            want |= 0o644
+        os.chmod(path, want)
+    except OSError as e:
+        logger.debug("video import: could not adjust permissions on %s (%s)", os.path.basename(str(path)), e)
+
+
+def _copy_timestamps_only(src: str, dst: str) -> None:
+    """Copy atime/mtime without copying broken source permission bits like 000."""
+    try:
+        st = os.stat(src)
+        os.utime(dst, (st.st_atime, st.st_mtime))
+    except OSError as e:
+        logger.info("video import: kept the copy of %s without its timestamps (%s)",
+                    os.path.basename(str(dst)), e)
 
 
 def atomic_verified_copy(src: str, dst: str) -> None:
@@ -815,16 +903,11 @@ def atomic_verified_copy(src: str, dst: str) -> None:
     tmp = os.path.join(os.path.dirname(d) or ".",
                        os.path.basename(d) + ".tmp." + uuid.uuid4().hex[:8])
     try:
-        # the data first, then the metadata as a courtesy. copy2 did both, and
-        # on shares that refuse chmod/utime/xattrs (unraid shfs, nfs with squash,
-        # smb) the metadata step raised "[Errno 13] Permission denied" AFTER the
-        # data was safely copied, failing an import that had worked (a user's report, sept 25 2026)
+        # copy bytes first, then timestamps only (never copystat mode bits: a
+        # torrent download with mode 000 would stamp 000 onto the library copy).
         shutil.copyfile(src, tmp)
-        try:
-            shutil.copystat(src, tmp)
-        except OSError as e:
-            logger.info("video import: kept the copy of %s without its timestamps/permissions (%s)",
-                        os.path.basename(d), e)
+        _copy_timestamps_only(src, tmp)
+        ensure_accessible_mode(tmp)
         src_size = os.path.getsize(src)
         tmp_size = os.path.getsize(tmp)
         if src_size != tmp_size:
@@ -840,6 +923,28 @@ def atomic_verified_copy(src: str, dst: str) -> None:
         raise
 
 
+def atomic_hardlink(src: str, dst: str) -> None:
+    """Hardlink ``src`` at ``dst``: the same file under a second name, no
+    bytes copied. Linked under a temp name then renamed, so an existing copy
+    at ``dst`` (an upgrade in place) is replaced in one step. Raises OSError
+    when the two can't share a file (different drives, a share or file
+    system without links); the caller copies instead."""
+    d = str(dst)
+    os.makedirs(os.path.dirname(d) or ".", exist_ok=True)
+    tmp = os.path.join(os.path.dirname(d) or ".",
+                       os.path.basename(d) + ".tmp." + uuid.uuid4().hex[:8])
+    os.link(str(src), tmp)
+    try:
+        ensure_accessible_mode(tmp)
+        os.replace(tmp, d)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def atomic_verified_move(src: str, dst: str) -> None:
     """Move with the same guarantees as ``atomic_verified_copy``.
 
@@ -850,6 +955,7 @@ def atomic_verified_move(src: str, dst: str) -> None:
     os.makedirs(os.path.dirname(str(dst)) or ".", exist_ok=True)
     try:
         os.replace(str(src), str(dst))
+        ensure_accessible_mode(str(dst))
         return
     except OSError as e:
         if getattr(e, "errno", None) != errno.EXDEV:
@@ -886,6 +992,10 @@ class _RealFS:
     @staticmethod
     def move(src, dst):
         atomic_verified_move(src, dst)
+
+    @staticmethod
+    def link(src, dst):
+        atomic_hardlink(src, dst)
 
     @staticmethod
     def save_url(url, dst):

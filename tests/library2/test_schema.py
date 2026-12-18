@@ -27,11 +27,13 @@ _EXPECTED_TABLES = {
     # third #1062 review: P2C-1 settled album homes, and the run-once markers
     # (P2C-5) the schema now keeps itself
     "lib2_home_settled_files", "lib2_upgrade_repairs",
+    "lib2_startup_passes",  # schema._pass_ran_recently
     "lib2_provider_attempts", "lib2_media_server_mappings", "lib2_library_roots",
     # Cached artist counts used only as the artist list's ORDER BY key.
     "lib2_artist_rollup",
     # Provider credit snapshots, linked when a guest artist joins (A04).
     "lib2_provider_credits",
+    "lib2_credit_checks",
     "lib2_catalogue_redirects", "lib2_catalogue_provider_aliases",
     # The Songs tab's search index (upstream #1906 speed): the FTS5 table with
     # its shadow tables, the dirty queue and the build/count state.
@@ -43,6 +45,10 @@ _EXPECTED_TABLES = {
     # the recording-identity pass's marks and re-pointed release tracks
     # (review 5 W2-WE-2: it reads only what changed since its last pass)
     "lib2_recording_identity_state", "lib2_recording_identity_dirty",
+    # music analysis (waveform, BPM, key, transitions, sonic similarity)
+    "lib2_track_analysis",
+    # #2549: version titles healed back, each with its undo
+    "lib2_title_heals",
 }
 
 

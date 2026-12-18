@@ -27,6 +27,7 @@ from core.runtime_state import download_batches, download_tasks, tasks_lock
 from core.spotify_client import Track as SpotifyTrack
 from core.download_plugins.types import track_candidates
 from utils.logging_config import get_logger
+from utils.log_context import with_job
 
 # Must live under the soulsync.* namespace — handlers only attach there. The
 # old bare getLogger(__name__) ("core.downloads.task_worker") had no handler,
@@ -59,6 +60,31 @@ def _resolve_worker_source(username):
         return _resolve_download_source(username)
     except Exception:
         return 'soulseek'
+
+
+def _blocked_sources(task_id) -> list:
+    """the cooled sources that had this track this run and could not start
+    it (#2414), in the order they were met"""
+    with tasks_lock:
+        return list((download_tasks.get(task_id) or {}).get('_cooldown_blocked') or ())
+
+
+def _source_blocked(task_id, source) -> bool:
+    from core.downloads.source_cooldown import canonical
+    name = canonical(source)
+    return bool(name) and name in _blocked_sources(task_id)
+
+
+def _holding_for_cooled(task_id) -> bool:
+    """best-quality mode held out for a better file on a cooling source"""
+    with tasks_lock:
+        return (download_tasks.get(task_id) or {}).get('_cooldown_hold') is not None
+
+
+def _single_source_cooling(deps, task_id) -> bool:
+    """single-source mode and that one source is the cooled one that had it"""
+    mode = str(getattr(deps.download_orchestrator, 'mode', '') or '').lower()
+    return mode != 'hybrid' and _source_blocked(task_id, mode)
 
 
 def _cand_user_file(candidate):
@@ -105,6 +131,68 @@ def _youtube_ytsearch_fallback(deps, query, track, tracks_result, profile_id=Non
         len(extra),
     )
     return deps.get_valid_candidates(extra, track, query, profile_id) or None
+
+
+def _hybrid_source_order(orch) -> list:
+    """the hybrid source order, most wanted first."""
+    order = list(getattr(orch, 'hybrid_order', None) or [])
+    if not order:
+        primary = getattr(orch, 'hybrid_primary', 'soulseek')
+        secondary = getattr(orch, 'hybrid_secondary', '')
+        order = [primary, secondary] if secondary and secondary != primary else [primary]
+    return order
+
+
+def _source_key(orch, name) -> str:
+    """one spelling per source, so 'deezer_dl' and 'deezer' count as one."""
+    try:
+        norm = getattr(orch, '_normalize_source_name', None)
+        canon = norm(name) if callable(norm) else None
+    except Exception:
+        canon = None
+    return str(canon or name or '').lower()
+
+
+def _primary_only_exclusions(orch, exclude):
+    """(primary, exclude) for one query in hybrid priority mode (#2330).
+
+    search_with_fallback runs the whole chain per query, so when soulseek
+    found nothing for query 1, youtube got query 1 and its download started
+    before soulseek ever saw queries 2..n. the query loop searches only the
+    first usable source now. the hybrid fallback after the loop gives every
+    later source all the queries. primary is None when nothing could be
+    picked, and the exclusions come back unchanged (the old chain search)."""
+    exclude = list(exclude or [])
+    try:
+        blocked = {str(s).lower() for s in exclude if s}
+        order = _hybrid_source_order(orch)
+        primary = None
+        for name in order:
+            if not name or str(name).lower() in blocked:
+                continue
+            client = orch.client(name)
+            if not client:
+                continue
+            if hasattr(client, 'is_configured') and not client.is_configured():
+                continue
+            primary = name
+            break
+        if primary is None:
+            return None, exclude
+        primary_key = _source_key(orch, primary)
+        rest = [n for n in order
+                if n and str(n).lower() not in blocked
+                and _source_key(orch, n) != primary_key]
+        chain = getattr(orch, '_resolve_source_chain', None)
+        if callable(chain):
+            for n in chain() or []:
+                if (n and n not in rest and str(n).lower() not in blocked
+                        and _source_key(orch, n) != primary_key):
+                    rest.append(n)
+        return primary, exclude + rest
+    except Exception as exc:
+        logger.debug("[Modal Worker] primary-only hybrid pick failed: %s", exc)
+        return None, exclude
 
 
 async def _search_fallback_source(client, query, track_hint, profile_id):
@@ -394,6 +482,10 @@ def _attempt_with_tier_fallthrough(deps, task_id, batch_id, track, results, cand
             task = download_tasks.get(task_id)
             if not task or task.get('status') == 'cancelled':
                 return False
+            if quality_first and task.get('_cooldown_hold') is not None:
+                # the best file waits on a cooling source (#2414): a lower
+                # tier is exactly what best-quality mode must not take
+                return False
             used = set(task.get('used_sources') or ())
         remaining = [r for r in (results or [])
                      if _cand_user_file(r) not in offered
@@ -497,6 +589,13 @@ def _same_recording(mine: Any, theirs: Any) -> bool:
     its own conflates every alternate take of a song.
     """
     from core.downloads.status import track_info_identity
+    from core.wishlist.soundcloud_exact import exact_id_of, is_exact_track
+
+    # an exact SoundCloud upload is only ever itself
+    if is_exact_track(mine) != is_exact_track(theirs):
+        return False
+    if is_exact_track(mine):
+        return exact_id_of(mine) == exact_id_of(theirs)
 
     mine_id = _dedup_provider_identity(mine)
     theirs_id = _dedup_provider_identity(theirs)
@@ -629,6 +728,7 @@ def _wait_for_soulseek_login(task_id: str, deps: Any, exclude: list) -> str:
         _time.sleep(LOGIN_WAIT_POLL_SECONDS)
 
 
+@with_job("dl", lambda task_id, *a, **k: task_id, unique=False)
 def download_track_worker(task_id: str, batch_id: Optional[str], deps: TaskWorkerDeps) -> None:
     """Run one task under the library its batch fills (#1199).
 
@@ -636,13 +736,19 @@ def download_track_worker(task_id: str, batch_id: Optional[str], deps: TaskWorke
     the staging match -- and all of it has to answer for the library this file
     is going into, not for whoever happens to own the pool thread.
     """
-    if not batch_id:
-        return _download_track_worker(task_id, batch_id, deps)
-    from core.library_scope import batch_scope, library_scope
+    # a retry of a track that waited for a cooled source (#2414) runs as
+    # that wait: its start may go ahead of the source's queue
+    from core.downloads.source_cooldown import wait_ticket
     with tasks_lock:
-        batch = dict(download_batches.get(batch_id) or {})
-    with library_scope(batch_scope(batch)):
-        return _download_track_worker(task_id, batch_id, deps)
+        _wait_id = (download_tasks.get(task_id) or {}).get('_source_wait_id')
+    with wait_ticket(_wait_id):
+        if not batch_id:
+            return _download_track_worker(task_id, batch_id, deps)
+        from core.library_scope import batch_scope, library_scope
+        with tasks_lock:
+            batch = dict(download_batches.get(batch_id) or {})
+        with library_scope(batch_scope(batch)):
+            return _download_track_worker(task_id, batch_id, deps)
 
 
 def _download_track_worker(task_id: str, batch_id: Optional[str], deps: TaskWorkerDeps) -> None:
@@ -747,6 +853,13 @@ def _download_track_worker(task_id: str, batch_id: Optional[str], deps: TaskWork
         track.explicit = wanted_flag(track_data)
         logger.info(f"[Modal Worker] Starting download task for: {track.name} by {track.artists[0] if track.artists else 'Unknown'}")
 
+        # An exact SoundCloud upload is that one file: everything below matches
+        # by title and artist, so it takes its own path before any of it.
+        from core.wishlist.soundcloud_exact import is_exact_track
+        if is_exact_track(track_data):
+            from core.downloads.soundcloud_exact_task import run_exact_soundcloud_task
+            return run_exact_soundcloud_task(task_id, batch_id, track_data, track, deps)
+
         # === CROSS-BATCH DEDUP: has a sibling batch already obtained this file? ===
         _owner_id, _owner = _find_owning_sibling(task_id, track)
         if _owner_id:
@@ -780,6 +893,10 @@ def _download_track_worker(task_id: str, batch_id: Optional[str], deps: TaskWork
                 download_tasks[task_id]['current_candidate_index'] = 0
                 download_tasks[task_id]['retry_count'] = 0
                 download_tasks[task_id]['candidates'] = []
+                # cooled sources that had the track this run (#2414), and in
+                # best-quality mode how good the best of them was
+                download_tasks[task_id]['_cooldown_blocked'] = []
+                download_tasks[task_id].pop('_cooldown_hold', None)
                 # CRITICAL: Preserve used_sources from previous retry attempts (don't reset to empty set)
                 # If this is a retry, the monitor will have already marked failed sources
                 if 'used_sources' not in download_tasks[task_id]:
@@ -922,6 +1039,14 @@ def _download_track_worker(task_id: str, batch_id: Optional[str], deps: TaskWork
                 set(_t.get('searched_queries') or ()) if cached_first else set()
             )
         _exclude_for_hybrid_album = None
+        # hybrid priority mode: each query goes to the first source only, and
+        # the hybrid fallback below runs every query on the next sources
+        # (#2330). records which queries each source has had.
+        _primary_only = (
+            not _pooled_search
+            and getattr(deps.download_orchestrator, 'mode', '') == 'hybrid'
+        )
+        _ran_on = {}
         for query_index, query in enumerate(search_queries):
             # Cancellation check before each query
             with tasks_lock:
@@ -978,6 +1103,11 @@ def _download_track_worker(task_id: str, batch_id: Optional[str], deps: TaskWork
                     logger.debug("[Modal Worker] album-source-exclusion check failed: %s", _exc_filter_err)
                 # Fold in budget-exhausted sources (per-source quarantine retry).
                 _exclude_sources = list(_exhausted_sources)
+                # a cooled source that already had this track and could not
+                # start it (#2414): the next queries go to the next sources
+                for _cooled in _blocked_sources(task_id):
+                    if _cooled not in _exclude_sources:
+                        _exclude_sources.append(_cooled)
                 if _exclude_for_hybrid_album:
                     _exclude_sources.extend(_exclude_for_hybrid_album)
                 # slskd logged out of Soulseek (a server ban, a reconnect):
@@ -989,6 +1119,10 @@ def _download_track_worker(task_id: str, batch_id: Optional[str], deps: TaskWork
                     return
                 if _login == 'skip' and 'soulseek' not in _exclude_sources:
                     _exclude_sources.append('soulseek')
+                _query_primary = None
+                if _primary_only:
+                    _query_primary, _exclude_sources = _primary_only_exclusions(
+                        deps.download_orchestrator, _exclude_sources)
                 # Live search ticker (#1156): slskd's poller fires this on every
                 # response tick — the hook existed through the whole plugin chain
                 # but the download path never passed one.
@@ -1033,6 +1167,10 @@ def _download_track_worker(task_id: str, batch_id: Optional[str], deps: TaskWork
                 tracks_result, _albums_result = deps.run_async(
                     deps.download_orchestrator.search(query, **_search_kwargs)
                 )
+                if _query_primary:
+                    _ran_on.setdefault(
+                        _source_key(deps.download_orchestrator, _query_primary),
+                        set()).add(query)
                 # files inside soulseek folder groups are candidates too (#2228)
                 tracks_result = track_candidates(tracks_result, _albums_result)
                 logger.debug(f"Search completed for task {task_id}, got {len(tracks_result) if tracks_result else 0} results")
@@ -1125,6 +1263,19 @@ def _download_track_worker(task_id: str, batch_id: Optional[str], deps: TaskWork
                                 deps.store_batch_source(batch_id, used_username, used_filename)
                             return  # Success, exit the worker
                         else:
+                            if _pooled_search and _holding_for_cooled(task_id):
+                                # best-quality mode: the best file is on a
+                                # cooling source. later queries could only
+                                # offer worse ones, so wait for it (#2414)
+                                search_diagnostics.append(
+                                    f'"{query}": the best file is on a cooling source, waiting for it')
+                                break
+                            if _single_source_cooling(deps, task_id):
+                                # the one source has it but is cooling down: the
+                                # other queries would only find it again (#2414)
+                                search_diagnostics.append(
+                                    f'"{query}": {len(candidates)} passed filters, waiting for the source')
+                                break
                             with tasks_lock:
                                 _why = list((download_tasks.get(task_id) or {}).get('start_failures') or ())
                             search_diagnostics.append(
@@ -1157,11 +1308,7 @@ def _download_track_worker(task_id: str, batch_id: Optional[str], deps: TaskWork
         if not _pooled_search and getattr(deps.download_orchestrator, 'mode', '') == 'hybrid':
             try:
                 orch = deps.download_orchestrator
-                hybrid_order = getattr(orch, 'hybrid_order', None) or []
-                if not hybrid_order:
-                    primary = getattr(orch, 'hybrid_primary', 'soulseek')
-                    secondary = getattr(orch, 'hybrid_secondary', '')
-                    hybrid_order = [primary, secondary] if secondary and secondary != primary else [primary]
+                hybrid_order = _hybrid_source_order(orch)
 
                 # Resolve via the orchestrator's generic accessor — the
                 # legacy per-source attrs were dropped in the registry
@@ -1188,11 +1335,19 @@ def _download_track_worker(task_id: str, batch_id: Optional[str], deps: TaskWork
                     fb_client = source_clients[fallback_source]
                     if hasattr(fb_client, 'is_configured') and not fb_client.is_configured():
                         continue
+                    if _source_blocked(task_id, fallback_source):
+                        continue
 
-                    # Release sources must see the whole bounded track-query
-                    # ladder; their album hint is cached once for this task.
-                    fb_queries = search_queries if fallback_source in ('torrent', 'usenet') else search_queries[:2]
+                    # every source gets every query (#2330): the query loop
+                    # only searched the first source, so this is where the
+                    # next ones see queries 2..n. a query this source already
+                    # had in the loop (it was first then) is not run again.
+                    _had = _ran_on.get(_source_key(orch, fallback_source), set())
+                    fb_queries = [q for q in search_queries if q not in _had]
                     for fb_query in fb_queries:
+                        if _source_blocked(task_id, fallback_source):
+                            # it had the track and is cooling down (#2414)
+                            break
                         try:
                             logger.warning(f"[Hybrid Fallback] Trying {fallback_source}: '{fb_query}'")
                             with tasks_lock:
@@ -1208,6 +1363,8 @@ def _download_track_worker(task_id: str, batch_id: Optional[str], deps: TaskWork
                                 if task_id not in download_tasks or download_tasks[task_id]['status'] == 'cancelled':
                                     return
                             if not fb_results:
+                                search_diagnostics.append(
+                                    f'{fallback_source} "{fb_query}": no results found')
                                 continue
                             fb_candidates = _judge(deps, fb_results, track, fb_query, _profile_id, decision_pool)
                             if not fb_candidates:
@@ -1215,6 +1372,15 @@ def _download_track_worker(task_id: str, batch_id: Optional[str], deps: TaskWork
                                     deps, fb_query, track, fb_results, _profile_id)
                                 if extra:
                                     fb_candidates = extra
+                            if not fb_candidates:
+                                # these used to reach the review modal through
+                                # the per-query chain, keep them there
+                                search_diagnostics.append(
+                                    f'{fallback_source} "{fb_query}": {len(fb_results)} results '
+                                    f'but none passed quality/artist filters')
+                                from core.downloads.validation import filter_soundcloud_previews
+                                all_raw_results.extend(
+                                    filter_soundcloud_previews(fb_results[:20], track))
                             if fb_candidates:
                                 logger.warning(f"[Hybrid Fallback] {fallback_source} found {len(fb_candidates)} valid candidates!")
                                 with tasks_lock:
@@ -1248,6 +1414,17 @@ def _download_track_worker(task_id: str, batch_id: Optional[str], deps: TaskWork
             _fallback_artist = track.artists[0] if track.artists else ''
             if deps.try_version_mismatch_fallback(track.name, _fallback_artist, task_id, batch_id):
                 return  # fallback re-dispatched; batch completion handled by reprocess thread
+
+        # a cooled source had it and nothing else did (#2414): wait for that
+        # source instead of failing. the batch hears the task is done, the
+        # track retries by itself when the source is free (source_waits.py)
+        _waiting_on = _blocked_sources(task_id)
+        if _waiting_on:
+            from core.downloads.source_waits import park
+            if park(task_id, batch_id, _waiting_on[0]):
+                if batch_id:
+                    deps.on_download_completed(batch_id, task_id, False)
+                return
 
         _record_decision(
             deps, task_id, decision_pool,

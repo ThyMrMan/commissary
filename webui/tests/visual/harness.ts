@@ -32,9 +32,21 @@ function viteAssets(placement: 'head' | 'body') {
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
   const entry = manifest['src/app/main.tsx'];
   if (placement === 'head') {
-    return (entry.css ?? [])
-      .map((css: string) => `<link rel="stylesheet" href="/static/dist/${css}">`)
-      .join('\n');
+    // core/webui/assets.py: modulepreload the entry and its static imports
+    const files: string[] = [];
+    const walk = (key: string) => {
+      const meta = manifest[key];
+      if (!meta || files.includes(meta.file)) return;
+      files.push(meta.file);
+      for (const child of meta.imports ?? []) walk(child);
+    };
+    walk('src/app/main.tsx');
+    return [
+      ...files.map((file) => `<link rel="modulepreload" href="/static/dist/${file}">`),
+      ...(entry.css ?? []).map(
+        (css: string) => `<link rel="stylesheet" href="/static/dist/${css}">`,
+      ),
+    ].join('\n');
   }
   return `<script type="module" src="/static/dist/${entry.file}"></script>`;
 }
@@ -47,15 +59,17 @@ export function renderIndex() {
     initial_accent_rgb: '29, 185, 84',
     initial_accent_light_rgb: '42, 255, 116',
     initial_accent_neon_rgb: '133, 255, 178',
+    initial_accent_on_light_rgb: '21, 128, 61',
     'initial_particles_enabled | tojson': 'false',
     'initial_worker_orbs_enabled | tojson': 'false',
     'initial_reduce_effects | tojson': 'false',
     'initial_max_performance | tojson': 'false',
     'profile_gate_rules | tojson': 'null',
-    // Commissary: upstream's index.html reads it (#2156) but its harness never set
-    // it; the admin, so the sidebar shows from the first frame as in the baselines
-    'boot_profile | tojson': '{"id": 1, "is_admin": true, "can_download": true}',
+    // the signed-in profile the shell boots with: none in the screenshots
+    'boot_profile | tojson': 'null',
     soulsync_base_version: '0.0.0',
+    // web_server.py's build id meta tag (a fixed value: screenshots must not change per build)
+    soulsync_build: 'visual-test',
     // Commissary: no fork head CSS, so pages compare against upstream's baselines
     commissary_head: '',
   };

@@ -25,15 +25,18 @@ import {
   NumberField,
   OrderList,
   Row,
+  SecretField,
   SectionLabel,
   Select,
   Switch,
+  TextField,
 } from '../ui';
 import s from '../ui/settings.module.css';
 import { GenresCard } from './downloads/filtering-view';
 import { useLoadedDraft, useLoads, useSettings } from './library-card';
 import { MusicTagOptions, RedownloadDeleted } from './library-organization';
 import { text } from './source-panels';
+import { ManagedLibraryPresetCard, TagHealthCard } from './tag-health-and-preset';
 
 type Section_ = Record<string, unknown>;
 
@@ -178,6 +181,129 @@ function ArtSources({ store }: { store: SettingsStore }) {
     </div>
   );
 }
+
+// ── lyrics sources (Wave 1) ──
+
+export const LYRICS_SOURCES = [
+  { id: 'lrclib', name: 'LRCLIB', wordSync: false },
+  { id: 'paxsenix', name: 'Paxsenix (Apple Music / QQ)', wordSync: true },
+  { id: 'lyricsplus', name: 'LyricsPlus', wordSync: true },
+  { id: 'betterlyrics', name: 'BetterLyrics', wordSync: true },
+  { id: 'lrcred', name: 'lrc.red', wordSync: true },
+  { id: 'netease', name: 'NetEase Cloud Music', wordSync: true },
+  { id: 'musixmatch', name: 'Musixmatch', wordSync: false },
+] as const;
+
+const DEFAULT_LYRICS_ENABLED: Record<string, boolean> = {
+  lrclib: true,
+  paxsenix: false,
+  lyricsplus: false,
+  betterlyrics: false,
+  lrcred: false,
+  netease: false,
+  musixmatch: false,
+};
+
+const lyricsSourceName = (id: string) => LYRICS_SOURCES.find((src) => src.id === id)?.name ?? id;
+
+export function normalizeLyricsSources(saved: unknown): {
+  order: string[];
+  enabled: Record<string, boolean>;
+  prefer_word_synced: boolean;
+} {
+  const valid = new Set<string>(LYRICS_SOURCES.map((src) => src.id));
+  const raw = (saved && typeof saved === 'object' ? saved : {}) as {
+    order?: unknown;
+    enabled?: Record<string, unknown>;
+    prefer_word_synced?: unknown;
+  };
+  const order: string[] = [];
+  for (const id of Array.isArray(raw.order) ? raw.order : []) {
+    if (typeof id === 'string' && valid.has(id) && !order.includes(id)) order.push(id);
+  }
+  for (const src of LYRICS_SOURCES) {
+    if (!order.includes(src.id)) order.push(src.id);
+  }
+  const enabled: Record<string, boolean> = { ...DEFAULT_LYRICS_ENABLED };
+  if (raw.enabled && typeof raw.enabled === 'object') {
+    for (const src of LYRICS_SOURCES) {
+      if (src.id in raw.enabled) enabled[src.id] = raw.enabled[src.id] === true;
+    }
+  }
+  return {
+    order,
+    enabled,
+    prefer_word_synced: raw.prefer_word_synced !== false,
+  };
+}
+
+function LyricsSources({ store }: { store: SettingsStore }) {
+  const settings = useSettings(store);
+  const meta = (settings.metadata_enhancement || {}) as Section_;
+  const current = normalizeLyricsSources(meta.lyrics_sources);
+
+  const commit = (next: {
+    order: string[];
+    enabled: Record<string, boolean>;
+    prefer_word_synced: boolean;
+  }) => {
+    store.set('metadata_enhancement', 'lyrics_sources', next);
+  };
+
+  return (
+    <div id="lyrics-source-list">
+      <OrderList
+        label="Lyrics sources, first tried first"
+        items={current.order.map((id) => ({
+          id,
+          name: lyricsSourceName(id),
+          mark: <Mark icon="link" size="sm" />,
+          keepAction: true,
+          action: (
+            <Switch
+              aria-label={`Use ${lyricsSourceName(id)} for lyrics`}
+              data-lyrics-toggle={id}
+              checked={current.enabled[id] === true}
+              onChange={(event) =>
+                commit({
+                  ...current,
+                  enabled: { ...current.enabled, [id]: event.target.checked },
+                })
+              }
+            />
+          ),
+        }))}
+        role={(id, _index, order) => {
+          if (current.enabled[id] !== true) return 'Off: not asked';
+          const place = order.filter((x) => current.enabled[x] === true).indexOf(id);
+          return place === 0
+            ? 'Asked first'
+            : `Asked ${place + 1}${['nd', 'rd'][place - 1] ?? 'th'}`;
+        }}
+        dropText={(_id, index) => `Drop here: place ${index + 1}`}
+        afterText={(order) => {
+          const first = order.find((id) => current.enabled[id] === true);
+          return first ? `${lyricsSourceName(first)} is asked first.` : 'None is switched on.';
+        }}
+        onChange={(order) => commit({ ...current, order })}
+        minItems={current.order.length}
+        keepText="Switch it off instead"
+      />
+    </div>
+  );
+}
+
+const AI_TARGET_LANGUAGES: Array<{ value: string; label: string }> = [
+  { value: 'en', label: 'English' },
+  { value: 'es', label: 'Spanish' },
+  { value: 'fr', label: 'French' },
+  { value: 'de', label: 'German' },
+  { value: 'pt', label: 'Portuguese' },
+  { value: 'it', label: 'Italian' },
+  { value: 'ja', label: 'Japanese' },
+  { value: 'ko', label: 'Korean' },
+  { value: 'zh', label: 'Chinese' },
+];
 
 // ── tag embedding ──
 
@@ -432,6 +558,18 @@ function ServiceTags({
   );
 }
 
+/** Phase 10: preferred script / language for artist & album names */
+export const PREFERRED_SCRIPT_OPTIONS = [
+  { value: 'original', label: 'Original script' },
+  { value: 'english', label: 'English' },
+  { value: 'romanised', label: 'Romanised (Latin)' },
+] as const;
+
+export function preferredScript(raw: unknown): string {
+  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  return PREFERRED_SCRIPT_OPTIONS.some((o) => o.value === value) ? value : 'original';
+}
+
 /** "Fill empty tags automatically" (core/library2/tag_fill.py). unset is
  *  Fill empty tags only: the import already fills blanks the same way */
 export const FILL_EMPTY_TAGS_OPTIONS = [
@@ -445,13 +583,114 @@ export function fillEmptyTags(raw: unknown): string {
   return FILL_EMPTY_TAGS_OPTIONS.some((o) => o.value === value) ? value : 'fill';
 }
 
+/** the lyrics model setting: '' is automatic (the subtitle model) */
+export function whisperLyricsModel(raw: unknown): string {
+  return typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+}
+
+/** automatic, then the models on disk; a saved model that is no longer on
+ *  disk stays listed so the select shows what is really saved */
+export function whisperLyricsModelOptions(installed: string[], saved: string) {
+  const names = [...installed];
+  if (saved && !names.includes(saved)) names.push(saved);
+  return [
+    { value: '', label: 'Automatic (the subtitle model)' },
+    ...names.map((n) => ({
+      value: n,
+      label: installed.includes(n) ? n : `${n} (not downloaded)`,
+    })),
+  ];
+}
+
+export const WHISPER_LYRICS_LANGUAGES = [
+  { value: '', label: 'Detect for each song' },
+  { value: 'en', label: 'English' },
+  { value: 'es', label: 'Spanish' },
+  { value: 'fr', label: 'French' },
+  { value: 'it', label: 'Italian' },
+  { value: 'de', label: 'German' },
+  { value: 'pt', label: 'Portuguese' },
+  { value: 'nl', label: 'Dutch' },
+  { value: 'sv', label: 'Swedish' },
+  { value: 'pl', label: 'Polish' },
+  { value: 'ru', label: 'Russian' },
+  { value: 'tr', label: 'Turkish' },
+  { value: 'ja', label: 'Japanese' },
+  { value: 'ko', label: 'Korean' },
+  { value: 'zh', label: 'Chinese' },
+  { value: 'hi', label: 'Hindi' },
+  { value: 'ar', label: 'Arabic' },
+] as const;
+
+export function whisperLyricsLanguage(raw: unknown): string {
+  return typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+}
+
+/** the list, plus a saved code it doesn't have (so the select shows what
+ *  the server really uses) */
+export function whisperLyricsLanguageOptions(saved: string) {
+  const list: { value: string; label: string }[] = WHISPER_LYRICS_LANGUAGES.map((o) => ({ ...o }));
+  if (saved && !list.some((o) => o.value === saved)) list.push({ value: saved, label: saved });
+  return list;
+}
+
 export function MusicTags({ store }: { store: SettingsStore }) {
   const settings = useSettings(store);
   const loads = useLoads(store);
   const meta = (settings.metadata_enhancement || {}) as Section_;
   const post = (settings.post_processing || {}) as Section_;
+  const loudness = (settings.loudness || {}) as Section_;
+  const lyricsAi = (settings.lyrics_ai || {}) as Section_;
+  const lyricsAiEnabled = loads ? lyricsAi.enabled === true : false;
+  const lyricsSrcCfg = normalizeLyricsSources(meta.lyrics_sources);
+  const aiBaseUrl = useLoadedDraft(
+    store,
+    text(lyricsAi.base_url || 'http://localhost:11434/v1'),
+    (val) => store.set('lyrics_ai', 'base_url', val.trim()),
+  );
+  const aiModel = useLoadedDraft(store, text(lyricsAi.model || 'llama3.2'), (val) =>
+    store.set('lyrics_ai', 'model', val.trim()),
+  );
+  const [whisperStatus, setWhisperStatus] = useState<{
+    available: boolean;
+    active_model?: string | null;
+    reason?: string;
+    installed_models?: string[];
+  } | null>(null);
+  useEffect(() => {
+    if (!loads) return;
+    let live = true;
+    void (async () => {
+      try {
+        const res = await fetch('/api/library/v2/lyrics/whisper/status');
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          available?: boolean;
+          active_model?: string | null;
+          reason?: string;
+          installed_models?: unknown;
+        };
+        if (live && typeof data.available === 'boolean') {
+          setWhisperStatus({
+            available: data.available,
+            active_model: data.active_model ?? null,
+            reason: typeof data.reason === 'string' ? data.reason : undefined,
+            installed_models: Array.isArray(data.installed_models)
+              ? data.installed_models.filter((m): m is string => typeof m === 'string')
+              : [],
+          });
+        }
+      } catch {
+        // leave status null when offline or mocked without this endpoint
+      }
+    })();
+    return () => {
+      live = false;
+    };
+  }, [loads]);
   // before a load the markup's own defaults show (most switches on)
   const enabled = loads ? meta.enabled !== false : true;
+  const whisperEnabled = loads ? meta.whisper_lyrics_enabled === true : false;
   const duration = useLoadedDraft(store, text(post.duration_tolerance_seconds ?? 0), (raw) =>
     store.set('post_processing', 'duration_tolerance_seconds', parseFloat(raw) || 0),
   );
@@ -541,7 +780,7 @@ export function MusicTags({ store }: { store: SettingsStore }) {
           <Row
             label="Save lyrics the player finds beside library songs"
             htmlFor="lrclib-cache-player"
-            help="When the player finds lyrics on LRClib for a library song, it saves them next to the file as .lrc or .txt. An existing lyrics file is never overwritten."
+            help="When the player finds lyrics online for a library song, it saves them next to the file as .lrc (and .elrc for word-by-word) or .txt. Existing files are never overwritten."
           >
             <Switch
               id="lrclib-cache-player"
@@ -550,15 +789,212 @@ export function MusicTags({ store }: { store: SettingsStore }) {
             />
           </Row>
           <Row
-            label="Apply ReplayGain tags after download"
+            stack
+            label="Online lyrics sources"
+            help="Local .elrc/.lrc files and embedded tags always come first. Only LRCLIB is on by default; extra word-sync services are opt-in. Each enabled source receives song title, artist, album, duration, and ISRC when a song has no local lyrics. Whisper stays the last resort."
+          >
+            <LyricsSources store={store} />
+          </Row>
+          <Row
+            label="Prefer word-by-word synced lyrics"
+            htmlFor="lyrics-prefer-word-sync"
+            help="When an earlier source only has line-synced lyrics, also check word-sync providers for karaoke highlighting."
+          >
+            <Switch
+              id="lyrics-prefer-word-sync"
+              checked={lyricsSrcCfg.prefer_word_synced}
+              onChange={(event) =>
+                setMeta('lyrics_sources')({
+                  ...lyricsSrcCfg,
+                  prefer_word_synced: event.target.checked,
+                })
+              }
+            />
+          </Row>
+          <Row
+            label="AI lyrics translation"
+            htmlFor="lyrics-ai-enabled"
+            help="Translate lyrics on demand using any OpenAI-compatible endpoint (including local Ollama) and cache the result per track and language."
+          >
+            <Switch
+              id="lyrics-ai-enabled"
+              checked={lyricsAiEnabled}
+              onChange={(event) => store.set('lyrics_ai', 'enabled', event.target.checked)}
+            />
+          </Row>
+          {lyricsAiEnabled && (
+            <>
+              <Row
+                field
+                label="OpenAI-compatible endpoint URL"
+                htmlFor="lyrics-ai-base-url"
+                help="Defaults to local Ollama (http://localhost:11434/v1). Also works with OpenAI, OpenRouter, or LM Studio."
+              >
+                <TextField
+                  id="lyrics-ai-base-url"
+                  wide
+                  mono
+                  value={aiBaseUrl.value}
+                  placeholder="http://localhost:11434/v1"
+                  onChange={(event) => aiBaseUrl.onChange(event.target.value)}
+                />
+              </Row>
+              <Row
+                field
+                label="API key (optional for local Ollama)"
+                htmlFor="lyrics-ai-api-key"
+                help="Stored encrypted. Leave blank when using a local Ollama server."
+              >
+                <SecretField
+                  id="lyrics-ai-api-key"
+                  value={text(lyricsAi.api_key)}
+                  placeholder="sk-..."
+                  onChange={(val) => store.set('lyrics_ai', 'api_key', val)}
+                />
+              </Row>
+              <Row
+                field
+                label="Model name"
+                htmlFor="lyrics-ai-model"
+                help="Model sent to /chat/completions (for example llama3.2, qwen2.5, or gpt-4o-mini)."
+              >
+                <TextField
+                  id="lyrics-ai-model"
+                  mono
+                  value={aiModel.value}
+                  placeholder="llama3.2"
+                  onChange={(event) => aiModel.onChange(event.target.value)}
+                />
+              </Row>
+              <Row
+                field
+                label="Target language"
+                htmlFor="lyrics-ai-language"
+                help="Language used when you click Translate in the player."
+              >
+                <Select
+                  id="lyrics-ai-language"
+                  value={text(lyricsAi.target_language || 'en')}
+                  options={AI_TARGET_LANGUAGES}
+                  onChange={(event) =>
+                    store.set('lyrics_ai', 'target_language', event.target.value)
+                  }
+                />
+              </Row>
+            </>
+          )}
+          <Row
+            label="Generate synced lyrics locally with Whisper"
+            htmlFor="whisper-lyrics-enabled"
+            help="When LRClib has no lyrics for a song, transcribe the audio locally with faster-whisper into a synced .lrc file and embed it."
+            more={
+              whisperStatus
+                ? whisperStatus.available
+                  ? `Whisper ready (model: ${whisperStatus.active_model || 'installed'}). Uses the models in Library > Subtitles.`
+                  : `Whisper is not ready yet: ${(whisperStatus.reason || 'install faster-whisper and a model').replace(/\.+$/, '')}. Get a model in Library > Subtitles.`
+                : 'Uses the local Whisper engine and the models in Library > Subtitles. Off by default because local transcription uses the CPU or GPU.'
+            }
+            warn={
+              whisperEnabled && whisperStatus && !whisperStatus.available
+                ? `Whisper is enabled, but not ready: ${(whisperStatus.reason || 'get a model in Library > Subtitles').replace(/\.+$/, '')}.`
+                : undefined
+            }
+          >
+            <Switch
+              id="whisper-lyrics-enabled"
+              checked={whisperEnabled}
+              onChange={(event) => setMeta('whisper_lyrics_enabled')(event.target.checked)}
+            />
+          </Row>
+          {whisperEnabled && (
+            <>
+              <Row
+                field
+                label="Whisper model for lyrics"
+                htmlFor="whisper-lyrics-model"
+                help="Which downloaded model writes song lyrics. Automatic uses the subtitle model."
+                more="Singing over a band is harder than speech. large-v3 hears the most words; the turbo and distil models are quicker but drop lines in songs. Download models in Library > Subtitles."
+              >
+                <Select
+                  id="whisper-lyrics-model"
+                  value={whisperLyricsModel(meta.whisper_lyrics_model)}
+                  options={whisperLyricsModelOptions(
+                    whisperStatus?.installed_models ?? [],
+                    whisperLyricsModel(meta.whisper_lyrics_model),
+                  )}
+                  onChange={(event) => setMeta('whisper_lyrics_model')(event.target.value)}
+                />
+              </Row>
+              <Row
+                field
+                label="Lyrics language"
+                htmlFor="whisper-lyrics-language"
+                help="Detect works out each song's language. Pick one if most of your music is in it; Whisper guesses wrong more often on sung words than on speech."
+              >
+                <Select
+                  id="whisper-lyrics-language"
+                  value={whisperLyricsLanguage(meta.whisper_lyrics_language)}
+                  options={whisperLyricsLanguageOptions(
+                    whisperLyricsLanguage(meta.whisper_lyrics_language),
+                  )}
+                  onChange={(event) => setMeta('whisper_lyrics_language')(event.target.value)}
+                />
+              </Row>
+              <Row
+                label="Separate the vocals first"
+                htmlFor="whisper-lyrics-separate"
+                help="Splits each song into vocals and music with Sample Studio's separator, then transcribes only the vocals. Whisper hears far more of the words over a band."
+                more="Slower: about the song's own length on a server without a graphics card, and 1 to 1.5 GB of memory while it runs. The first use downloads the separation model. If the split fails, the whole song is transcribed as before."
+              >
+                <Switch
+                  id="whisper-lyrics-separate"
+                  checked={meta.whisper_lyrics_separate === true}
+                  onChange={(event) => setMeta('whisper_lyrics_separate')(event.target.checked)}
+                />
+              </Row>
+              <Row
+                label="Skip the quiet parts first"
+                htmlFor="whisper-lyrics-vad"
+                help="Runs a speech detector first and only transcribes what it hears as voice. Saves time on a server without a graphics card."
+                more="Off by default: the detector was trained on talking and can miss singing over loud music, which leaves a song with only a line or two."
+              >
+                <Switch
+                  id="whisper-lyrics-vad"
+                  checked={meta.whisper_lyrics_vad === true}
+                  onChange={(event) => setMeta('whisper_lyrics_vad')(event.target.checked)}
+                />
+              </Row>
+            </>
+          )}
+          <Row
+            label="Write ReplayGain tags"
             htmlFor="replaygain-enabled"
-            help="Measures loudness and writes ReplayGain track gain and peak tags. Needs ffmpeg; adds a few seconds per track."
+            help="Writes ReplayGain track gain and peak tags into your files. Needs ffmpeg. Songs the background loudness check measures get their tags written too, and so does Write Tags."
+            more="Turning it on later writes what the loudness check already measured, without measuring again. A file that already has ReplayGain keeps its own."
           >
             <Switch
               id="replaygain-enabled"
               checked={post.replaygain_enabled === true}
               onChange={(event) =>
                 store.set('post_processing', 'replaygain_enabled', event.target.checked)
+              }
+            />
+          </Row>
+          {/* #2553: tags without the few seconds per download. the background
+              check measures new songs later, when Background work lets it */}
+          <Row
+            sub
+            hidden={post.replaygain_enabled !== true}
+            label="Measure right after each download"
+            htmlFor="replaygain-at-download"
+            help="Adds a few seconds per track. Off: new songs are measured later by the background loudness check, and get their tags then."
+            more="When the background check runs is set in Settings, System, Background work. Nights only keeps it to 1 to 7 am. The background check has to be on (Library, Loudness)."
+          >
+            <Switch
+              id="replaygain-at-download"
+              checked={post.replaygain_at_download !== false}
+              onChange={(event) =>
+                store.set('post_processing', 'replaygain_at_download', event.target.checked)
               }
             />
           </Row>
@@ -591,6 +1027,19 @@ export function MusicTags({ store }: { store: SettingsStore }) {
         <SectionLabel title="Tag options" hint="How several artists and genres are written" />
         <Card>
           <MusicTagOptions store={store} />
+          <Row
+            field
+            label="Preferred script"
+            htmlFor="preferred-script"
+            help="Choose whether artist and release names stay in their original script or prefer English or romanised (Latin) aliases and MusicBrainz Pseudo-Releases."
+          >
+            <Select
+              id="preferred-script"
+              value={loads ? preferredScript(meta.preferred_script) : 'original'}
+              options={PREFERRED_SCRIPT_OPTIONS.map((o) => ({ ...o }))}
+              onChange={(event) => setMeta('preferred_script')(event.target.value)}
+            />
+          </Row>
         </Card>
 
         <SectionLabel
@@ -636,8 +1085,37 @@ export function MusicTags({ store }: { store: SettingsStore }) {
         </Card>
       </div>
 
+      <SectionLabel title="Loudness" hint="Levelling for songs that came without ReplayGain" />
+      <Card>
+        <Row
+          label="Measure loudness in the background"
+          htmlFor="loudness-measure-missing"
+          help="Songs with no ReplayGain are measured with ffmpeg, one at a time, so the player can level them. Songs that have ReplayGain are never measured."
+          more="Off stops the measuring. What was already measured is kept, and still goes into the files when Write ReplayGain tags is on."
+        >
+          <Switch
+            id="loudness-measure-missing"
+            checked={loads ? loudness.measure_missing !== false : true}
+            onChange={(event) => store.set('loudness', 'measure_missing', event.target.checked)}
+          />
+        </Row>
+      </Card>
+
       <SectionLabel title="Genres" hint="Which genre tags are kept when music is tagged" />
       <GenresCard store={store} />
+
+      <TagHealthCard enabled={loads > 0} />
+      <ManagedLibraryPresetCard
+        enabled={loads > 0}
+        onApplied={async () => {
+          try {
+            const resp = await fetch('/api/settings');
+            if (resp.ok) store.hydrate(await resp.json());
+          } catch {
+            // Non-fatal if offline or mocked.
+          }
+        }}
+      />
     </>
   );
 }

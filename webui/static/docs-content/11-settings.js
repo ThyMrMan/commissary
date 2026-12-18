@@ -27,10 +27,26 @@ Settings save themselves a moment after you change them. The status at the top r
 - **HiFi** — no credentials at all. Free lossless downloads from community-run hifi-api instances, which you add and health-check in the HiFi sheet (Downloads › Sources).
 - **Deezer** — App ID, App Secret, and Redirect URI (OAuth), or an ARL token for playlist access and downloads. Powers favorites, playlists, and Deezer downloads.
 - **Discogs** — Personal access token for release metadata.
-- **AcoustID** — audio fingerprinting and download verification. From 1 January 2027 AcoustID only answers when your own AcoustID account is linked. Paste the user API key from your acoustid.org account page into the AcoustID card. Once SoulSync ships its own application key, the card also has **Link account**: acoustid.org opens, you sign in (MusicBrainz, Google or an email address) and approve SoulSync, and it sends you back to Settings. The card shows the code too, with a copy button, for typing at acoustid.org/link on another device, and says Linked once you approve. Until then, keep the application key you registered: it works with your user key. Without a linked account after the cutoff, fingerprinting stops and says so (on the card, in scans and in the log) instead of failing quietly.
+- **AcoustID** — audio fingerprinting and download verification. From 1 January 2027 AcoustID only answers when your own AcoustID account is linked. Paste the user API key from your acoustid.org account page into the AcoustID card. Once SoulSync ships its own application key, the card also has **Link account**: acoustid.org opens, you sign in (MusicBrainz, Google or an email address) and approve SoulSync, and it sends you back to Settings. The card shows the code too, with a copy button, for typing at acoustid.org/link on another device, and says Linked once you approve. SoulSync's own application key is used unless you set one of your own: AcoustID rate limits each application key across everyone using it, so your own key gets a limit of its own. Linking uses your own key too when it is saved first; an account linked before you saved it keeps SoulSync's key, and the card says to link again. A lookup AcoustID turns away for its rate limit is tried again a few times before the file is left for the AcoustID Scanner. Without a linked account after the cutoff, fingerprinting stops and says so (on the card, in scans and in the log) instead of failing quietly.
 - **ListenBrainz** — User token (username optional) for listening-history import and scrobbling. The recommended scrobbler: free and open, no subscription. Self-hosted **Maloja** or **Koito**? Click its button under the card to fill in the address (it keeps the server you typed, else localhost on its usual port), then paste that server's API key as the token. History sync from Stats reads each one's own history.
 
 Each service is a tile on **Connections › Servers and services**, with its status in words beside the dot. Click a tile to open its sheet; **Test** is at the foot of the sheet.
+`
+        },
+        {
+            id: 'set-giveback',
+            title: 'Give back to MusicBrainz and AcoustID',
+            lede: 'Send what SoulSync identified back to the open databases it names your music with. Off until you turn it on.',
+            body: `
+**Connections › Give back** has three switches, all off until you turn them on. Everything goes under your own accounts, a little at a time, and nothing is ever sent twice.
+
+- **Send fingerprints**: AcoustID fingerprints, each with its MusicBrainz recording, the same submission Picard makes. Only for songs SoulSync is sure of: the file matched by fingerprint at import (or its MusicBrainz track tag names the recording), no tag names a different recording, it never failed a fingerprint check, and its length agrees with the song's to within three seconds. A name match alone never counts. Needs your AcoustID account linked on the AcoustID card. At most 20 fingerprints in one request every 15 minutes or so.
+- **Send ISRCs**: when a file SoulSync is sure of carries an ISRC in its tags that its MusicBrainz recording lacks, SoulSync adds it under your MusicBrainz account (**Connect** opens MusicBrainz; approve SoulSync, then paste the code it shows). It checks each recording first and skips ISRCs MusicBrainz already has. One request a second at most. This needs SoulSync registered as a MusicBrainz application; until a release ships with that, the card says so.
+- **Show albums to add**: lists albums SoulSync found on Spotify, Deezer, Apple Music, Tidal, Qobuz or Bandcamp that MusicBrainz didn't have when SoulSync looked. **Add to MusicBrainz** opens MusicBrainz's add release form already filled in (title, artist, type, date, label, barcode, track list with lengths, and the source page as a link). You check it against the source, fix what is wrong and submit it yourself. SoulSync never edits MusicBrainz on its own.
+
+**Given so far** counts what each part has sent. **Send now** runs a batch without waiting for the next turn, at the same pace.
+
+> MusicBrainz only takes ISRCs, barcodes, tags and ratings from apps; anything else is a person's edit. That is why albums open the form for you instead of being added automatically.
 `
         },
         {
@@ -85,9 +101,21 @@ No media server at all: SoulSync itself is the player and library manager. Impor
 
 For **Usenet**, SoulSync downloads each NZB from Prowlarr itself and hands SABnzbd or NZBGet the file, the way Sonarr does. Their queue shows the release name straight away, never a "Trying to fetch NZB" entry or the Prowlarr link with your api key, and they don't need to reach Prowlarr. If the NZB can't be fetched, nothing is sent to the client and the grab fails with the reason (for example the indexer's HTTP error).
 
+**Fake lossless files are skipped.** A Soulseek file that says FLAC (or ALAC, WAV and the like) but whose size works out under 128 kbit/s for its length can't be real lossless audio: a stub, a cut-off upload or a mislabelled file. It's skipped before downloading, and the download's review lists it as **too small for lossless** with the number. Real lossless never gets that low, even quiet solo piano. A file whose size or length isn't known is kept, and streaming sources aren't checked (their sizes are estimates).
+
+**How an album uses the order.** Soulseek (one user's whole folder), Torrent, Usenet and Lidarr can fetch a whole album in one go; the others go track by track. An album takes the whole-album sources at the top of the order, in turn, until one gets it. The first track-by-track source ends that list, so with Soulseek, Deezer, Torrent, an album tries Soulseek's folders and never a torrent. Any tracks still missing then come one at a time from your track-by-track sources (Torrent and Usenet aren't used one track at a time for an album: each grab would be the whole release again).
+
+**Album order.** Under the music order, **Albums use their own order** lets whole albums take the same sources in another order: Soulseek, Torrent, Usenet first for albums while singles keep Soulseek, Deezer, Torrent. It only rearranges the sources the music order has on, never adds one, and the line under it says what an album will try. Album upgrades follow it too. Off, albums use the music order.
+
+**One song from an album torrent.** When the best torrent for a single song is a whole album or discography, SoulSync tells qBittorrent, Transmission or Deluge to download only that song (and the cover art) instead of gigabytes you didn't ask for. It only does this when it can name the song's file for sure: a torrent holding an archive, or a song title that matches no file or more than one, downloads whole like before. A torrent your client already had is never trimmed, and a quality profile that also imports the album's other tracks from the release always downloads it whole. A private tracker's torrent always downloads whole too (those trackers count a partial download as a hit and run), and SoulSync still imports only the song you asked for. aria2 always downloads whole.
+
+**More than one download client.** Under **Download clients** on the Downloads page, **Your download clients** lists the default torrent and usenet clients (set up in the Torrent and Usenet sheets) and any more you add: **Torrent client** or **Usenet client** takes a name, the client (qBittorrent, Transmission, Deluge, aria2, SABnzbd, NZBGet), its address and login, and its own category, save path and completed path. **Test** checks it answers. **Where each library downloads** lets Music, Audiobooks and every movie and TV library pick a client: a 4K library to its own Deluge, stand-up to a second qBittorrent, audiobooks to their own. A movie or TV library can also set its own category, save path and completed path; audiobooks their category (their folder stays the audiobook download folder); music uses the client's own category and folders. A library with nothing set uses the default clients. Every download remembers its client, so progress, import, cancel and seeding all go to the right one. Removing a client puts the libraries that used it back on the default.
+
 **A shared qBittorrent.** If your qBittorrent is set to add torrents stopped, or to stop them once the metadata is in, everything SoulSync adds sits there and never downloads. Turn on **Start the torrents SoulSync adds** in the torrent client section and SoulSync's torrents start anyway, while what other apps add keeps your qBittorrent setting. It is off by default and only applies to qBittorrent.
 
 **Pacing indexer searches.** Prowlarr passes every search straight to your indexers, so SoulSync spaces them out: 2 seconds between searches and at most 20 a minute by default, one budget for music and video together. Both are in the Prowlarr section as **Seconds between searches** and **Searches per minute, at most**. Raise the first if a tracker answers 429 Too Many Requests or Prowlarr marks an indexer unhealthy; a tracker that asks for 11 seconds between requests wants 12 or more. 0 turns either one off. A manual search waits its turn behind background searches.
+
+**An indexer that says "too many downloads" rests.** Many indexers cap downloads per hour or per day and answer 429 when you're over. When one turns down a grab like that (or a search sent to it alone), only that indexer rests: for as long as it asks, else 15 minutes, never more than a day. Searches leave it out, and a release it shares with another indexer is taken from the other one. The indexer list in the Prowlarr section shows **resting until 14:05** on it. Rests reset when SoulSync restarts.
 
 **Lidarr in a hybrid chain.** When the chain has Lidarr and another source, the download dialogs and the wishlist's selection bar show **Whole album via Lidarr**. On, the album goes to Lidarr, which grabs the whole release. Off, Lidarr is skipped and the next source gets the tracks. **Whole album via Lidarr, on by default** in the Lidarr settings sets where the switch starts, and it is what automatic wishlist runs use. If Lidarr finds nothing to grab within 10 minutes the album moves on to the next source; a grab that is running is waited on for up to 6 hours. In Lidarr Only mode a miss ends the album there.
 
@@ -121,6 +149,7 @@ These live on other tabs, not Downloads:
 
 - **Storefront Country (iTunes)** — on the **Connections** tab, under the iTunes / Apple Music service card: which store region to search, with fallback options if a release isn't available in your region
 - **Lossy copy** — on the **Quality** tab ("Create lossy copy of downloaded FLAC files"): optionally keep a lossy copy of each downloaded FLAC alongside the original
+- **Also convert lossy downloads** (Quality, with the lossy copy on; off by default): an AAC, Opus or Vorbis download is converted to the lossy copy's format too, at no more than its own bitrate, and the quality check judges it by what it becomes, so an AAC 320 passes an MP3-320-only list instead of being quarantined. A converted file is never counted as better than the file it came from, so it never stops a real upgrade, and a file already in that format is left alone
 - **YouTube cookies** — on **Downloads › Sources**, in the YouTube sheet ("Browser cookies" / "Paste cookies.txt"): authenticate with a browser profile or a \`cookies.txt\` file when YouTube rate-limits anonymous downloads
 
 ![Downloads, Sources: the music order as a list, Soulseek tried first, then YouTube, then Qobuz, each row saying its place](settings-downloads.jpg)
@@ -138,18 +167,27 @@ These live on other tabs, not Downloads:
 - **AcoustID verification** — fingerprints each download and quarantines files that don't match the expected track
 - **Duration tolerance** (Library › Tags and artwork): how far a file's length can drift from the expected length before it's quarantined. **0 = auto**: 3s short (5s for tracks over 10 minutes) or 15s long. Raise it if good files keep landing in quarantine for being a few seconds off, which is common with CD rips (pregaps, trimmed silence) and alternate masters. A set value applies both ways, so anything under 15 also tightens the long side. Max 60
 
+- **While Spotify is unavailable** (Connections › Metadata source, shown when Spotify is the primary source): during a Spotify rate limit or after its sign-in lapses, metadata comes from Deezer (the default), iTunes or MusicBrainz until Spotify is back. The switch and the return are written to the log once each, so an import made during a ban can be traced
+- **Preferred genre source and one spelling per genre** (Library › Tags and artwork, Genres): when several sources have genres for an album or artist, the one you pick keeps its genres (then Discogs, Spotify, Deezer, Last.fm, iTunes and TheAudioDB), so a library doesn't mix two vocabularies. Its genres come in where the album or artist is matched on that source, when its enrichment or **Refresh metadata** runs; until then the best ranked source's stay, and a media server's genres rank after every source. Off (the default), the last source that has genres wins, as before. **One spelling per genre** writes the same genre one way whoever named it: Electro as Electronic, Film Scores and Game Scores as Soundtrack, Hip Hop and Rap/Hip Hop as Hip-Hop, R&B/Soul and RnB as R&B.
 - **Fill empty tags automatically** (Library › Tags and artwork, Library files): when the library learns something after a download (a genre, a year, a track total), SoulSync writes it into the tags the file left blank. **Fill empty tags only** (the default) never replaces a tag the file has; **Fill and update** also replaces tags that differ from the library; **Off** leaves them as Library Re-tag findings. Hand-tagged and locked albums, files still downloading or seeding, and read-only files are left alone, and every fill can be undone from **Tools → Filled Tags**
+- **Preferred script** (Library › Tags and artwork, Tag options): keep artist and release names in their **Original script** (default), or prefer **English** or **Romanised (Latin)** MusicBrainz aliases and Pseudo-Release tracklists
+- **Tag health and Make it perfect** (Library › Tags and artwork): shows a 0 to 100 library Tag Health score, letter grade, and pending issue counts, with a paged preview and a background **Make it perfect** run that pauses automatically for playback, resumes when clear, and picks back up automatically after a server restart. The score starts at 100 and deducts up to 40 points per open issue category based on \`min(40, 100 * share affected * weight)\` (for example, 7.7% of tracks out of sync at weight 2 deducts ~15 points for 85 / B)
+- **Managed library preset** (Library › Tags and artwork): one checklist to turn on the recommended tagging and repair defaults (album tag consistency, release-year repair, metadata gap filler, ReplayGain, missing lyrics, single-to-album, and more). Uncheck anything you want to skip; every setting stays individually switchable
+- **Online lyrics sources and AI translation** (Library › Tags and artwork): local \`.elrc\` / \`.lrc\` sidecars and embedded tags always come first. When a song has no local lyrics, SoulSync walks your enabled online sources in order (LRCLIB, Paxsenix, LyricsPlus, BetterLyrics, lrc.red, NetEase, Musixmatch; only LRCLIB is on until you turn others on, and each one you turn on is sent the song's title, artist, album, length and ISRC), cached and rate-limited, the whole lookup capped at the time the player allows, matching by ISRC first then duration within 2s and preferring word-by-word karaoke over line-synced over plain text. Local Whisper stays the last resort. Turning on **AI lyrics translation** lets the player translate lyrics through any OpenAI-compatible endpoint (including local Ollama, no key needed) and cache the result per track and language; romanisation for Korean, Japanese kana and Cyrillic works offline too
+- **Measure loudness in the background** (Library › Tags and artwork, Loudness): songs with no ReplayGain are measured with ffmpeg, one at a time, so the player can level them. On by default; off stops the measuring, and what was measured stays and still goes into the files when **Write ReplayGain tags** is on
+- **Write ReplayGain tags** (Library › Processing): ReplayGain goes into your files. **Measure right after each download** under it is on by default; turn it off and new songs wait for the background check, which runs when **Background work** (System › Tasks) lets it, so **Nights only** keeps all the measuring and tagging between 1 and 7 am
 
 ## Organization
 
-- **Path templates** — customize how artists, albums, and tracks are named and nested (e.g. \`$albumartist/$album/$track - $title\`). Variables use \`$name\` syntax: \`$albumartist\`, \`$artist\`, \`$album\`, \`$track\`, \`$title\`, \`$year\`, \`$discnum\`, \`$explicit\` (\`[E]\` on explicit tracks), \`$contentrating\` (\`[E]\` or \`[C]\`), \`$albumartistinfo\` / \`$albumartistcomposite\` / \`$albumartistclash\` (MusicBrainz's note, country or genre, to keep same-named artists apart), and more
+- **Path templates** — customize how artists, albums, and tracks are named and nested (e.g. \`$albumartist/$album/$track - $title\`). Variables use \`$name\` syntax: \`$albumartist\`, \`$artist\`, \`$album\`, \`$track\`, \`$title\`, \`$year\`, \`$discnum\`, \`$explicit\` (\`[E]\` on explicit tracks), \`$contentrating\` (\`[E]\` or \`[C]\`), \`$albumartistinfo\` / \`$albumartistcomposite\` / \`$albumartistclash\` (MusicBrainz's note, country or genre, to keep same-named artists apart), \`$albumartistthe\` / \`$albumartisttheletter\` (the album artist with a leading The moved to the end, and its first letter), and more
 - **Artist names**: \`$artist\` and \`$albumartist\` use the name your library has for the artist, found by id, so a source that spells them differently (Deezer's "Machine Gun Kelly" for a library's "mgk") doesn't start a second folder. The same goes for a name in another script: iTunes' "Δέσποινα Βανδή" files under a library's "Despina Vandi" (its usual Latin spelling, or a MusicBrainz alias your library stored). Set your own name in the artist's **Artist Settings > Folder and tag name**
-- **Live preview** — under each template is the path it makes for an example release, updated as you type and before you save. Switch the example between **Standard**, **Explicit**, **Multi-disc** and **Shared artist name** to see the content rating badges, the disc folder and the artist notes come out. It runs through the same code a real download does, so what it shows is what you get
+- **Live preview** — under each template is the path it makes for an example release, updated as you type and before you save. Switch the example between **Standard**, **Explicit**, **Multi-disc**, **Shared artist name** and **Symbols** to see the content rating badges, the disc folder, the artist notes and the symbol replacements come out. It runs through the same code a real download does, so what it shows is what you get
 - **A template that would not work** (a missing folder, a variable SoulSync doesn't know) is marked on its own field with the reason, and is not saved until you fix it. Every other setting on the page still saves as usual, and the save status takes you to the field
 - **Singles with several tracks**: a release your source calls a single can hold more than one track. On a customized Single Path Template each one keeps its own \`$track\` and \`$disc\`.
 - **Explicit and clean versions** (Filtering): **Prefer explicit versions when matching** ranks explicit files above clean ones and never skips anything. **Never download clean versions** goes further: a file marked Clean, Censored, Edited or Radio Edit is not picked at all unless the track is that cut itself, and the track waits on your Wishlist until a real one turns up.
 - **Multi-disc labels** — the **Multi-Disc Folder Label** setting controls the subfolder added automatically on multi-disc albums; put a disc variable in your template instead to take over
-- **Lookalike characters** — Windows doesn't allow \`: ? / \\ " * | < >\` in names, so by default they become \`_\` (\`AC_DC\`). Turn on **Keep symbols in names with lookalike characters** and they become lookalikes that work on every system instead (\`AC∕DC\`, \`What's Going On？\`), and a trailing dot is kept (\`DAMN․\`). New downloads use it right away; run Reorganize to rename what's already in your library
+- **Lookalike characters** — Windows doesn't allow \`: ? / \\ " * | < >\` in names, so by default they become \`_\` (\`AC_DC\`). Turn on **Keep symbols in names with lookalike characters** and they become lookalikes that work on every system instead (\`AC∕DC\`, \`What's Going On？\`), and a trailing dot is kept (\`DAMN․\`). **Colons in names** set to anything but Underscore and **Other symbols in names** set to Lidarr style come first, so lookalikes cover only what those leave, such as a trailing dot. New downloads use it right away; run Reorganize to rename what's already in your library
+- **Lidarr-style names** — **Colons in names** sets how a colon is written: Underscore (\`Vol. 4_ Live\`, the default), Delete (\`Vol. 4 Live\`), Smart (\`Vol. 4 - Live\`, and \`12:30\` becomes \`12-30\`), Space dash space (\`Vol. 4 - Live\`) or Dash (\`Vol. 4- Live\`). **Other symbols in names** set to Lidarr style writes \`/\` and \`\\\` as \`+\` (\`AC+DC\`), \`?\` as \`!\` and \`*\` as \`-\`, and drops \`< > | "\`. In each value a template fills in, it also writes a run of the same dot, dash, underscore or space as one (\`...\` as \`.\`, \`__init__\` as \`_init_\`), trims leading dots and spaces, and keeps a title's final dot inside a folder name (\`DAMN. (2017)\`); a folder or file name still never ends in a dot. With lookalike characters on, Underscore gives the lookalike instead. \`$albumartistthe\` moves a leading The, A or An to the end (\`Beatles, The\`, \`Beatles, The (UK)\`) and \`$albumartisttheletter\` is its first character if that is a letter or digit, else the second, else \`_\` (\`B\`, \`1\` for The 1975, \`_\` for !!!). Lidarr's default artist folder is \`{Artist Name}\`; with Smart and Lidarr style, \`$albumartisttheletter/$albumartistthe/$album ($year)/$albumartist - $album - $track - $title\` gives the artist and album folders Lidarr makes with the custom Artist Folder Format \`{Artist NameFirstCharacter}/{Artist NameThe}\`. Disc folders and file names follow SoulSync's own settings. Music video names keep their own rules: they follow neither setting, nor the lookalike switch. New downloads use them right away; run Reorganize to rename what's already in your library
 - **Detect multi-artist compilations** — file soundtracks and compilations under Various Artists instead of whichever contributor happened to be first
 
 ## Performance
@@ -211,6 +249,7 @@ The API pill has three more cards, each a switch that is off by default:
 - **MCP for AI clients** answers at \`/mcp\`, so Claude and other AI apps can drive SoulSync with one of these keys. See [MCP for AI clients](#api-mcp).
 - **Lidarr compatible API** answers at \`/lidarr\`, so request apps that only speak Lidarr can use SoulSync. Pick which profile's wishlist their requests land on. See [Lidarr compatible API](#api-lidarr).
 - **Seerr compatible API** answers at \`/seerr\`, so Seerr apps like Litefin can browse and request movies and shows. Pick the profile Jellyfin users with no profile of their own request as. With Seerr in front of SoulSync instead of Radarr and Sonarr, add **Your Seerr URL** and its **Seerr API key** (with **Test**) so requests are read in full from Seerr and approvals and availability go back to it. See [Seerr compatible API](#api-seerr).
+- **ReadMeABook** fills audiobook requests made in ReadMeABook. Add its URL and an admin **API token** (Settings, API tokens in ReadMeABook; it starts with \`rmab_\`), pick the profile requests are filed as when ReadMeABook doesn't say who asked (nothing is filed until you pick one), and **Test**. Every minute SoulSync reads the requests still waiting and files each one for the asker's profile, matched by Plex account and then by name: on the audiobook wishlist when the profile gets books right away, as a request for you when it asks first, nothing when it can't get books. Each request is handled once. SoulSync never approves anything in ReadMeABook; its library scan marks the request available once the book lands (its Plex audiobook library needs the Audnexus agent). Remove ReadMeABook's indexers and download client and turn off its auto approve, or both apps download the book.
 
 ## Log level
 
@@ -227,6 +266,25 @@ On **Library › Folders**. Your **Music library folder** is already covered —
 > [!TIP]
 > Docker users: mount the extra folder(s) into the container with read-write access, then add the container-side path here (e.g. \`/music2\`).
 
+## Read-only folders
+
+Each extra folder has a **Read-only** switch, for music that isn't SoulSync's to change: a shared NAS folder, another app's library (Lidarr's, say), a collection you keep by hand. SoulSync still reads, plays, matches and catalogues it, and shows it in your library like any other folder. It never changes a file in it:
+
+- no tags, ReplayGain values, embedded covers, lyrics (.lrc), cover.jpg, artist.jpg or .nfo files are written there
+- nothing in it is renamed, moved, upgraded to a better copy or deleted, by any tool, job or cleaner
+- the Tools page doesn't report fixes that would have to change those files (a missing track still shows: it downloads into your music library folder)
+
+The guard covers everything SoulSync runs, not a list of places that remember to check: any attempt to write into the folder is refused the way a read-only drive refuses it. A folder that holds your music library folder, the download folder or the staging folder can't be read-only (every import would fail): it's left writable and the log says why. A read-only Docker mount (\`:ro\`) works too, and doesn't need the switch.
+
+## Coming from Lidarr
+
+**Library › Folders › Coming from Lidarr** brings a Lidarr setup in, using the Lidarr address and API key from **Downloads › Lidarr**. Lidarr is only read, never changed.
+
+1. **Look at Lidarr** lists its root folders (how many artists each holds, whether SoulSync can see it), its artists and how many monitored albums it's still missing.
+2. Pick the folders to add. Each is **read-only** by default, so SoulSync never touches Lidarr's files while both run; switch it off when SoulSync should take the folder over. In Docker, type the path SoulSync sees the folder at.
+3. Pick which artists join your watchlist: **Monitored**, **All** or **None**. They're added by their MusicBrainz id; the watchlist's discography backfill then fills what's missing.
+4. **Bring it in** adds the folders, starts a scan and adds the artists. Running it again adds nothing twice.
+
 ## Other toggles
 
 - **Replace lower quality files on import** (Quality tab) — when importing a file SoulSync already has, keep the better copy automatically
@@ -241,7 +299,24 @@ On **Library › Folders**. Your **Music library folder** is already covered —
 
 ## Backups
 
-Backups don't live in Settings — they're on the **Tools** page, in the **Backup Manager** card: create a backup now, download copies for off-site storage, and restore from any previous backup. Scheduled backups run through the Backup Database system automation.
+Backups live under **Settings > System > Backups**: every database (music, video, player, audiobooks) with its backups, back up now, download, restore and delete. Each backup is checked, and a restore checks first and keeps what was there. Scheduled backups run through the Backup Database system automation.
+
+**Keeping backups** sets how many backups of each database are kept (five unless changed; manual and scheduled backups keep the same number) and the **Backup folder**: leave it empty to keep backups beside each database, or give a folder on another drive or a NAS (in Docker, mount it into the container first). Backups made before a folder was picked stay listed and can still be restored. A folder SoulSync can't write to is refused, and a backup never falls back to the database's own drive. A backup bound for another drive is made and checked beside the database first, then copied over in one pass and read back before it counts, so a backup on a NAS doesn't wait on the network for its check (this needs room for one more copy of the database beside it; without it, the backup is made straight in the folder). Restoring a backup from a NAS works from a local copy the same way. **Download everything** can be cancelled while it is being prepared: it stops at its next step (a database check that is already running finishes first), removes its own copies and leaves the databases and backups as they were.
+
+### Everything in one file
+
+**Download** makes one zip of everything a rescan can't bring back: every database, profile pictures and playlist covers, a \`README.txt\` and a \`manifest.json\` with the version, each database's schema, and a size and checksum for every file. The databases are copied and checked on the server first (a big library takes a few minutes, and needs free space for the copies), then the zip streams to your browser.
+
+**Put the encryption key in it** decides whether the key file goes in too. Every login and API key saved in Settings is locked with that key. With it in, a restore on another server has them all, and anyone with the zip can read them. Without it, the zip's README says a key is needed, and on another server they have to be entered again (or bring the key file over: **Download the key** further down the page).
+
+**Restore from a file** takes a zip from here, or one database backup file. It uploads in pieces, so an 11 GB library is fine, and nothing changes until you confirm:
+
+- every file is checked against its checksum, and a zip with anything the manifest doesn't list is refused
+- each database is checked (\`quick_check\`), and one from a newer SoulSync is refused: update first
+- the key is tried on the saved logins, and you are told whether they come back
+- you see each database's size and version, now and in the backup, before you confirm
+
+A full backup is swapped in the next time SoulSync starts, before anything opens a database. What is there now is kept beside it as \`<file>.pre-restore_<date>\` (the newest three are kept), and if any file can't be moved, everything is put back as it was. **Restart SoulSync to finish.** A music database on its own is restored right away, the way the Restore button on its backups does it.
 
 > [!WARNING]
 > **A backup is a secret.** It holds this server's identity (the key behind the **Server fingerprint** under Settings > System > Security), encrypted with the same \`.encryption_key\` as your saved passwords. Keep backups and that key private. A backup restored on another machine together with its \`.encryption_key\` answers as the same server, so **never run a restored copy next to the original**: shut the old one down first, or paired devices end up talking to whichever one answered last.
@@ -262,6 +337,30 @@ The **Metadata Cache Browser** on the Tools page shows the cached API responses 
 
 > [!TIP]
 > Most of this runs itself via the [system automations](#auto-system) — backups, search-history cleanup, and full cleanup on a schedule. Come here when you want to run something now or change the cadence.
+`
+        },
+        {
+            id: 'set-tasks',
+            title: 'Background Tasks',
+            lede: 'Everything SoulSync runs in the background on one page, and the outside services it calls.',
+            body: `
+**Settings → System → Tasks** (admins only) lists every background worker on the music and video side: the enrichment workers, library and video maintenance, running automations, the wishlist and watchlist runs, the database and metadata updates, auto import, loudness, skip markers, the video scan, AI subtitles, and the audio analysis process (with its memory use). **Everything / Music / Video** narrows the list.
+
+Each row says:
+
+- **Running**, **Idle**, **Paused**, **Waiting** (its outside service is paused, see below) or **Failed** (it never started, or its thread stopped).
+- What it is on right now, how long it has been at it, and how long it usually takes. A worker that has finished something says when.
+- **Stuck** in red when it has been on one item, or one run, far longer than its own normal: an item 20 times longer than its average (at least 10 minutes), a run 3 times longer than its last one (at least 30 minutes), or 6 hours when there is nothing to compare with. The database update counts as stuck after 15 minutes with no progress.
+
+The buttons are the ones each worker already has: **Pause** and **Resume**, **Stop** for a running maintenance job, the database update, the metadata update or the video scan (it asks first), and **Clear stuck** for a wishlist or watchlist run whose flag outlived it. A worker with no control of its own gets none here.
+
+## Outside services
+
+At the top, **Outside services** says whether every service SoulSync calls (MusicBrainz, Deezer, ListenBrainz, Last.fm, Spotify, Apple Music, Discogs, AudioDB, Ticketmaster, setlist.fm, the Cover Art Archive, fanart.tv, Amazon Music) is answering.
+
+When one keeps failing (it can't be reached, it times out, or it answers with server errors, five times in a row over at least ten seconds) SoulSync **pauses** it: calls to it fail at once with "paused until ..." instead of each one waiting out a timeout, and the enrichment workers that need it wait instead of marking your library "not found". The pause starts at 30 seconds. When it runs out one call goes through to check; if that works the service is back, if not the pause doubles, up to 15 minutes (30 for Amazon Music). **Resume** unpauses it at once.
+
+A service saying "no such thing" (a 404) or "slow down" (a 429, or anything that asks to retry later) never counts: those are answers, and each service's own rate limiting already handles them. Spotify's rate-limit ban works as before.
 `
         },
     ]

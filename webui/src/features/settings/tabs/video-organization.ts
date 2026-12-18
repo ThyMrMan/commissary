@@ -23,22 +23,51 @@ export type Org = Record<string, unknown>;
 export type Form = Record<string, string | boolean>;
 export type LoadState = 'idle' | 'loading' | 'loaded' | 'failed';
 
+export interface WhisperModel {
+  label: string;
+  blurb: string;
+  size_bytes?: number;
+  installed?: boolean;
+  disk_bytes?: number;
+  english_only?: boolean;
+  /** the quick test: how many times faster than real time */
+  bench?: { speed?: number; seconds?: number; device?: string; at?: string } | null;
+}
+
 export interface WhisperStatus {
   enabled?: boolean;
   downloaded?: boolean;
-  engine?: boolean;
-  engine_hint?: string;
+  engine?: boolean | string | null;
+  engine_hint?: string | null;
   model?: string;
-  disk_model?: string;
+  disk_model?: string | null;
+  installed?: string[];
   size_bytes?: number;
   downloaded_at?: string;
-  models?: Record<string, { label: string; blurb: string }>;
+  recommended?: string;
+  device?: string;
+  hardware?: {
+    summary?: string;
+    cuda?: boolean;
+    gpu?: string | null;
+    cuda_problem?: string | null;
+  };
+  models?: Record<string, WhisperModel>;
   download?: {
     state?: string;
     error?: string;
     model?: string;
     total_bytes?: number;
     downloaded_bytes?: number;
+  };
+  /** the NVIDIA libraries a visible card needs, as a download (#2442) */
+  gpu_pack?: {
+    offer?: boolean;
+    installed?: boolean;
+    working?: boolean;
+    state?: 'idle' | 'installing' | 'failed';
+    error?: string | null;
+    size_bytes?: number;
   };
 }
 
@@ -49,6 +78,49 @@ export interface Job {
   settings?: { dry_run?: boolean };
   last_run?: { finished_at?: string; auto_fixed?: number } | null;
   pending_findings_count?: number;
+}
+
+/** one ai subtitle job, as /api/video/subtitles/ai/jobs lists it */
+export interface AiJob {
+  id: number;
+  video_kind: string;
+  video_id: number;
+  language: string;
+  source: string;
+  state: string;
+  progress: number;
+  stage?: string | null;
+  eta_seconds?: number | null;
+  error?: string | null;
+  model?: string | null;
+  position?: number | null;
+  confidence?: number | null;
+}
+
+export interface AiQueue {
+  jobs: AiJob[];
+  watching?: boolean;
+  bench?: { running?: string | null; error?: string | null };
+}
+
+/** the order the model list shows, smallest first */
+export const WHISPER_ORDER = [
+  'tiny',
+  'base',
+  'small',
+  'medium',
+  'large-v3-turbo',
+  'large-v3',
+  'distil-large-v3',
+];
+
+/** "about 7 min for a 45 minute episode" from a measured speed (x real time);
+ *  vad skips silence and music, so about 70% of it is listened to */
+export function episodeMinutes(speed: number | undefined, minutes = 45) {
+  const v = Number(speed) || 0;
+  if (v <= 0) return '';
+  const m = Math.max(1, Math.round((minutes * 0.7) / v));
+  return `about ${m} min for a ${minutes} minute episode`;
 }
 
 interface State {
@@ -64,6 +136,8 @@ interface State {
   langsError: string;
   /** null: no status yet (or none to show) */
   job: Job | null;
+  /** the ai subtitle queue (running and waiting jobs) */
+  ai: AiQueue | null;
 }
 
 // ── the template previews: mirrors of core/video/organization ──
@@ -180,6 +254,49 @@ export function renderTemplate(tmpl: string, vals: Record<string, string>, colon
     .join('/');
 }
 
+// ── resolution labels (#2466): core/video/organization._with_resolution_label ──
+
+export const RESOLUTION_KEYS = ['2160p', '1080p', '720p', '480p'] as const;
+export const resLabelField = (key: string) => `res_label_${key}`;
+
+/** quality_eval.resolution_rank, as the key a label is stored under */
+export function resolutionKey(res: string): string {
+  const s = String(res || '').toLowerCase();
+  if (/2160|4k|uhd/.test(s)) return '2160p';
+  if (/1080/.test(s)) return '1080p';
+  if (/720/.test(s)) return '720p';
+  if (/576|480|sd/.test(s)) return '480p';
+  return '';
+}
+
+/** organization.clean_resolution_labels */
+export function cleanLabel(v: unknown): string {
+  return (
+    String(v ?? '')
+      // oxlint-disable-next-line no-control-regex
+      .replace(/[\\/:*?"<>|\x00-\x1f]/g, '')
+      .trim()
+      .slice(0, 24)
+      .trim()
+  );
+}
+
+/** the example values with $resolution as the form labels it */
+export function withResolutionLabel(eg: Record<string, string>, form: Form) {
+  const key = resolutionKey(eg.resolution);
+  const label = key ? cleanLabel(form[resLabelField(key)]) : '';
+  return label ? { ...eg, resolution: label } : eg;
+}
+
+function labelsFrom(o: Org): Form {
+  const raw = (
+    o.resolution_labels && typeof o.resolution_labels === 'object' ? o.resolution_labels : {}
+  ) as Record<string, unknown>;
+  const out: Form = {};
+  for (const k of RESOLUTION_KEYS) out[resLabelField(k)] = text(raw[k]);
+  return out;
+}
+
 // ── the subtitle chain ──
 
 export const SUBCHAIN_NETWORK_IDS = ['opensubtitles', 'subdl', 'subsource', 'embedded'];
@@ -238,6 +355,7 @@ export function fillForm(o: Org): Form {
     verify_with_ffprobe: !!o.verify_with_ffprobe,
     replace_existing: !!o.replace_existing,
     carry_subtitles: !!o.carry_subtitles,
+    torrent_hardlinks: o.torrent_hardlinks !== false,
     save_artwork: !!o.save_artwork,
     write_nfo: !!o.write_nfo,
     download_subtitles: !!o.download_subtitles,
@@ -256,6 +374,10 @@ export function fillForm(o: Org): Form {
     subtitle_autosync: !!o.subtitle_autosync,
     whisper_model: text(o.whisper_model, 'small'),
     whisper_enabled: !!o.whisper_enabled,
+    whisper_device: text(o.whisper_device, 'auto'),
+    ai_subs_wait_hours: or(o.ai_subs_wait_hours, 24),
+    ai_subs_pause_while_watching: o.ai_subs_pause_while_watching !== false,
+    ai_subs_threads: or(o.ai_subs_threads, 0),
     recycle_deletes: !!o.recycle_deletes,
     recycle_keep_days: text(o.recycle_keep_days || '', '7'),
     recycle_path: text(o.recycle_path),
@@ -263,6 +385,7 @@ export function fillForm(o: Org): Form {
     youtube_follow_count: or(o.youtube_follow_count, 5),
     youtube_sponsorblock: text(o.youtube_sponsorblock, 'off'),
     youtube_embed_subs: !!o.youtube_embed_subs,
+    ...labelsFrom(o),
   };
 }
 
@@ -276,6 +399,7 @@ const EMPTY_FORM: Form = {
   verify_with_ffprobe: false,
   replace_existing: false,
   carry_subtitles: false,
+  torrent_hardlinks: false,
   save_artwork: false,
   write_nfo: false,
   download_subtitles: false,
@@ -294,6 +418,10 @@ const EMPTY_FORM: Form = {
   subtitle_autosync: false,
   whisper_model: 'tiny',
   whisper_enabled: false,
+  whisper_device: 'auto',
+  ai_subs_wait_hours: '',
+  ai_subs_pause_while_watching: false,
+  ai_subs_threads: '',
   recycle_deletes: false,
   recycle_keep_days: '',
   recycle_path: '',
@@ -336,6 +464,7 @@ export function orgBody(f: Form, order: string[], echo: Echo) {
     verify_with_ffprobe: b('verify_with_ffprobe'),
     replace_existing: b('replace_existing'),
     carry_subtitles: b('carry_subtitles'),
+    torrent_hardlinks: b('torrent_hardlinks'),
     save_artwork: b('save_artwork'),
     write_nfo: b('write_nfo'),
     download_subtitles: b('download_subtitles'),
@@ -356,6 +485,10 @@ export function orgBody(f: Form, order: string[], echo: Echo) {
     subtitle_autosync: b('subtitle_autosync'),
     whisper_enabled: b('whisper_enabled'),
     whisper_model: s('whisper_model'),
+    whisper_device: s('whisper_device') || 'auto',
+    ai_subs_wait_hours: clampInt(f.ai_subs_wait_hours, 0, 720, 24),
+    ai_subs_pause_while_watching: b('ai_subs_pause_while_watching'),
+    ai_subs_threads: clampInt(f.ai_subs_threads, 0, 64, 0),
     ...echo,
     recycle_deletes: b('recycle_deletes'),
     recycle_keep_days: s('recycle_keep_days'),
@@ -364,11 +497,15 @@ export function orgBody(f: Form, order: string[], echo: Echo) {
     youtube_follow_count: s('youtube_follow_count'),
     youtube_sponsorblock: s('youtube_sponsorblock'),
     youtube_embed_subs: b('youtube_embed_subs'),
+    resolution_labels: Object.fromEntries(
+      RESOLUTION_KEYS.map((k) => [k, cleanLabel(f[resLabelField(k)])]).filter(([, v]) => v),
+    ),
   };
 }
 
 /** what Reset to Defaults posts: the backend fills the Radarr/Sonarr layout */
 export const RESET_BODY = {
+  resolution_labels: {},
   movie_template: '',
   episode_template: '',
   anime_episode_template: '',
@@ -377,6 +514,7 @@ export const RESET_BODY = {
   verify_with_ffprobe: true,
   replace_existing: true,
   carry_subtitles: true,
+  torrent_hardlinks: true,
   save_artwork: false,
   write_nfo: false,
   download_subtitles: false,
@@ -397,6 +535,13 @@ export function badLanguage(value: string) {
     .split(/[,\s;]+/)
     .filter(Boolean);
   return toks.find((t) => !/^[A-Za-z]{2,3}$/.test(t)) ?? null;
+}
+
+export function etaWords(seconds: number | null | undefined) {
+  const v = Number(seconds) || 0;
+  if (v <= 0) return '';
+  if (v < 90) return 'under 2 min left';
+  return `about ${Math.round(v / 60)} min left`;
 }
 
 export function whisperBytes(n: unknown) {
@@ -440,6 +585,7 @@ function createVideoOrganization() {
     whisperError: '',
     langsError: '',
     job: null,
+    ai: null,
   };
   let echo: Echo = {
     whisper_model_downloaded: false,
@@ -472,6 +618,7 @@ function createVideoOrganization() {
       loads: state.loads + 1,
     });
     void loadWhisper();
+    void loadAi();
   }
 
   async function load(): Promise<boolean> {
@@ -538,7 +685,7 @@ function createVideoOrganization() {
           whisper: d,
           whisperError: dl.state === 'error' && dl.error ? `Download failed: ${dl.error}` : '',
         });
-        if (dl.state === 'downloading') {
+        if (dl.state === 'downloading' || d.gpu_pack?.state === 'installing') {
           if (!poll) poll = setInterval(() => void loadWhisper(), 2000);
         } else stopPoll();
       }
@@ -546,6 +693,45 @@ function createVideoOrganization() {
     } catch {
       return false;
     }
+  }
+
+  let aiPoll: ReturnType<typeof setInterval> | null = null;
+  function stopAiPoll() {
+    if (aiPoll) {
+      clearInterval(aiPoll);
+      aiPoll = null;
+    }
+  }
+
+  /** the queue: polled every 3 s while something runs, waits or is tested */
+  async function loadAi(): Promise<void> {
+    try {
+      const r = await fetch('/api/video/subtitles/ai/jobs?active=1', {
+        headers: { Accept: 'application/json' },
+      });
+      const d = r.ok ? ((await r.json()) as AiQueue | null) : null;
+      if (!d) return;
+      const wasTesting = !!state.ai?.bench?.running;
+      set({ ai: d });
+      const busy = (d.jobs || []).length > 0 || !!d.bench?.running;
+      if (busy && !aiPoll) aiPoll = setInterval(() => void loadAi(), 3000);
+      if (!busy) stopAiPoll();
+      // a quick test just finished: its speed is in the model list
+      if (wasTesting && !d.bench?.running) void loadWhisper();
+    } catch {
+      // best-effort
+    }
+  }
+
+  async function post(url: string, body?: unknown, method = 'POST') {
+    const init: RequestInit = {
+      method,
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    };
+    if (body !== undefined) init.body = JSON.stringify(body);
+    const r = await fetch(url, init);
+    const d = ((await r.json().catch(() => ({}))) || {}) as { error?: string; message?: string };
+    return { ok: r.ok, status: r.status, error: d.message || d.error || '' };
   }
 
   return {
@@ -591,6 +777,52 @@ function createVideoOrganization() {
       set({ form: { ...state.form, whisper_enabled: on } });
       await save();
       await loadWhisper();
+    },
+    loadAi,
+    /** pick a model: an installed one is used from now on (saved), another
+     *  is only picked until it is installed */
+    pickModel: (model: string) => {
+      const installed = state.whisper?.installed || [];
+      set({ form: { ...state.form, whisper_model: model } });
+      if (installed.includes(model)) void save();
+    },
+    cancelDownload: async () => {
+      try {
+        await post(`${WHISPER_URL}/download/cancel`);
+      } finally {
+        void loadWhisper();
+      }
+    },
+    removeModel: async (model: string) => {
+      const r = await post(
+        `${WHISPER_URL}/models/${encodeURIComponent(model)}`,
+        undefined,
+        'DELETE',
+      );
+      if (!r.ok) set({ whisperError: `Could not remove ${model}: ${r.error || r.status}` });
+      await loadWhisper();
+    },
+    /** the GPU pack: downloads the NVIDIA libraries beside the models */
+    installGpuPack: async () => {
+      set({ whisperError: '' });
+      const r = await post(`${WHISPER_URL}/gpu-pack`);
+      if (!r.ok) set({ whisperError: `Could not add GPU support: ${r.error || r.status}` });
+      await loadWhisper();
+    },
+    removeGpuPack: async () => {
+      const r = await post(`${WHISPER_URL}/gpu-pack`, undefined, 'DELETE');
+      if (!r.ok) set({ whisperError: `Could not remove GPU support: ${r.error || r.status}` });
+      await loadWhisper();
+    },
+    /** the 30 second quick test: how fast this server runs the model */
+    bench: async (model: string) => {
+      const r = await post('/api/video/subtitles/ai/bench', { model });
+      if (!r.ok) set({ whisperError: `Could not run the quick test: ${r.error || r.status}` });
+      void loadAi();
+    },
+    cancelAiJob: async (id: number) => {
+      await post(`/api/video/subtitles/ai/jobs/${id}/cancel`);
+      void loadAi();
     },
     /** the picked model saved first, so the download names it */
     download: async () => {
@@ -654,7 +886,9 @@ function createVideoOrganization() {
         whisperError: '',
         langsError: '',
         job: null,
+        ai: null,
       };
+      stopAiPoll();
       loading = null;
       langsGood = 'en';
     },

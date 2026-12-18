@@ -121,6 +121,8 @@ def register_routes(bp):
                                          watcher=watcher, shelf_life=shelf)
             if threshold is not None:
                 out["shelf_life_threshold"] = threshold
+            from .library import _display_titles
+            _display_titles(db, kind, out.get("items"))
             return jsonify({"success": True, **out})
         except Exception:
             logger.exception("library manager titles failed")
@@ -153,7 +155,10 @@ def register_routes(bp):
             except Exception:   # noqa: BLE001 - no named profiles is a normal install
                 profiles = []
             try:
-                libraries = [{"id": x["id"], "name": x["name"]}
+                counts = out.get("library_counts") or {}
+                # titles in each library, by where their files sit (#2501): a
+                # movie with a 1080p and a 4K version counts in both
+                libraries = [{"id": x["id"], "name": x["name"], "count": int(counts.get(str(x["id"]), 0))}
                              for x in list_libraries(db, title_kind) if x.get("usable")]
             except Exception:   # noqa: BLE001
                 libraries = []

@@ -67,8 +67,12 @@ _SEED_DEFAULTS = {"seed_ratio_goal": 0.0, "seed_time_goal_hours": 0, "seed_remov
                   "usenet_remove_completed": "off",
                   # a release the client failed is replaced by the next one: on
                   "redownload_failed": True,
+                  # #2502: programs and shortcuts refused (on), the slow rule off
+                  "block_unsafe_files": True, "slow_min_kbps": 0, "slow_max_eta_hours": 0,
                   # Specials are monitored unless someone turns this off
-                  "monitor_specials": True}
+                  "monitor_specials": True,
+                  # no country's title is searched until someone picks one (#2367)
+                  "alt_title_countries": []}
 
 
 def test_load_defaults():
@@ -187,10 +191,9 @@ def test_the_video_settings_live_with_their_subject_not_on_one_dumping_tab():
     discovery = (tabs / "discovery" / "discovery-page.tsx").read_text(encoding="utf-8")
     assert "const TAB = 'discovery';" in discovery and "<ImportListsCard />" in discovery
 
-    # seeding has to be INSIDE the torrent panel, not merely on the same tab
-    panels = (tabs / "source-panels-more.tsx").read_text(encoding="utf-8")
-    torrent = panels.split("export function TorrentPanel(", 1)[1].split("\nexport function", 1)[0]
-    assert "<VideoSeedingGoals />" in torrent
+    # seeding sits with the other download policies (Downloads > Policies, #2415)
+    policies = (tabs / "downloads" / "policies-view.tsx").read_text(encoding="utf-8")
+    assert "<VideoSeedingGoals />" in policies
     assert 'id="video-seeding-goals"' in (tabs / "video-source-blocks.tsx").read_text(encoding="utf-8")
 
     # the vanilla video saver that read fields by id is gone (SETTINGS_PORT.md
@@ -244,8 +247,9 @@ def test_the_downloads_tab_holds_only_download_settings():
     tabs = _WEBUI / "src" / "features" / "settings" / "tabs" / "downloads"
     nav = (_WEBUI / "src" / "features" / "settings" / "nav.ts").read_text(encoding="utf-8")
     downloads = nav[nav.index("key: 'downloads',"):nav.index("key: 'quality',")]
-    assert re.findall(r"\{ key: '(\w+)', label: '(\w+)'", downloads) == [
-        ("sources", "Sources"), ("behaviour", "Behaviour"), ("filtering", "Filtering")]
+    assert re.findall(r"\{ key: '(\w+)', label: '([^']+)'", downloads) == [
+        ("sources", "Sources"), ("clients", "Clients"), ("indexers", "Indexers"),
+        ("libraries", "Library Downloads"), ("policies", "Policies"), ("filtering", "Filtering")]
     assert 'data-stg-react="downloads" data-stg-part="page"' in markup
     titles = re.findall(r'title="([^"]+)"', (tabs / "sources-view.tsx").read_text(encoding="utf-8"))
     titles = [t for t in titles if not t.startswith("Checks")]
@@ -259,9 +263,12 @@ def test_the_downloads_tab_holds_only_download_settings():
     # to Library > Tags and artwork (it filters tags, not downloads). The
     # wishlist rules and the YouTube follow count are Behaviour cards too,
     # drawn by components of their own (WishlistRules, YoutubeFollowCount)
-    assert titles == ["Download order", "Audiobook download options", "Indexers",
+    # #2415: Indexers is its own pill; the sources view names the audiobook
+    # catalogue and the shared download clients and indexers instead
+    assert titles == ["Download order", "Audiobook catalogue", "Shared download infrastructure",
                       "Download behaviour", "Retry logic", "Album publishing",
-                      "When a download fails", "Monitoring", "Explicit content",
+                      # #2367: the countries whose titles are searched too
+                      "When a download fails", "Searching", "Monitoring", "Explicit content",
                       "Size and version"], titles
     assert "<WishlistRules store={store} />" in behaviour
     assert "<YoutubeFollowCount />" in behaviour

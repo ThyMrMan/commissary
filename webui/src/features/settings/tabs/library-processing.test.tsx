@@ -15,7 +15,10 @@ import {
   MusicTags,
   artList,
   fillEmptyTags,
+  normalizeLyricsSources,
   postProcessingSummary,
+  whisperLyricsLanguageOptions,
+  whisperLyricsModelOptions,
 } from './library-processing';
 
 let store: SettingsStore;
@@ -67,6 +70,25 @@ describe('the rules', () => {
     expect(artList(['itunes', 'bogus', 'itunes', 'caa'], ['caa', 'deezer'])).toEqual({
       order: ['itunes', 'caa', 'deezer'],
       enabled: { itunes: true, caa: true, deezer: false },
+    });
+    expect(
+      normalizeLyricsSources({
+        order: ['paxsenix', 'bogus'],
+        enabled: { musixmatch: true },
+        prefer_word_synced: false,
+      }),
+    ).toMatchObject({
+      order: [
+        'paxsenix',
+        'lrclib',
+        'lyricsplus',
+        'betterlyrics',
+        'lrcred',
+        'netease',
+        'musixmatch',
+      ],
+      enabled: { lrclib: true, paxsenix: false, musixmatch: true },
+      prefer_word_synced: false,
     });
   });
 });
@@ -133,6 +155,7 @@ describe('Tags and artwork, and Import', () => {
     cards();
     fireEvent.click(input('lrclib-enabled'));
     fireEvent.click(input('lrclib-cache-player'));
+    fireEvent.click(input('whisper-lyrics-enabled'));
     fireEvent.click(input('replaygain-enabled'));
     fireEvent.change(input('duration-tolerance-seconds'), { target: { value: 'x' } });
     fireEvent.click(input('embed-qobuz'));
@@ -147,6 +170,7 @@ describe('Tags and artwork, and Import', () => {
       metadata_enhancement: {
         lrclib_enabled: false,
         lrclib_cache_player: false,
+        whisper_lyrics_enabled: true,
         'tags.quality_tag': false,
       },
       post_processing: { replaygain_enabled: true, duration_tolerance_seconds: 0 },
@@ -161,6 +185,21 @@ describe('Tags and artwork, and Import', () => {
       client_id: 'abc',
       tags: { track_id: true, artist_id: false },
     });
+  });
+
+  // #2408: the background loudness check can be turned off, and stays
+  // reachable with post-processing off (it isn't a download step)
+  it('the loudness check has its own switch, on until turned off', async () => {
+    act(() => store.hydrate({ metadata_enhancement: { enabled: false } }));
+    cards();
+    const sw = input('loudness-measure-missing');
+    expect(sw.checked).toBe(true);
+    expect(sw.closest('[hidden]')).toBeNull();
+    fireEvent.click(sw);
+    await waitFor(() => expect(store.hasPending()).toBe(false));
+    expect(saved().loudness).toEqual({ measure_missing: false });
+    act(() => store.hydrate({ loudness: { measure_missing: false } }));
+    expect(input('loudness-measure-missing').checked).toBe(false);
   });
 
   it('the art sources: saved first, connected ones after; moves and switches save the order', async () => {
@@ -254,5 +293,65 @@ describe('Fill empty tags automatically', () => {
     act(() => store.hydrate({ metadata_enhancement: { enabled: false } }));
     cards();
     expect(select().closest('#post-processing-options')!.hasAttribute('hidden')).toBe(true);
+  });
+});
+
+describe('Whisper lyrics (#2448)', () => {
+  it('the model, language and quiet-parts rows show only while Whisper is on', () => {
+    act(() => store.hydrate({ metadata_enhancement: { whisper_lyrics_enabled: false } }));
+    cards();
+    expect(input('whisper-lyrics-model')).toBeNull();
+    expect(input('whisper-lyrics-language')).toBeNull();
+    expect(input('whisper-lyrics-vad')).toBeNull();
+    expect(input('whisper-lyrics-separate')).toBeNull();
+  });
+
+  it('lists the downloaded models from the status, and saves the picks', async () => {
+    available = { available: true, active_model: 'small', installed_models: ['small', 'large-v3'] };
+    act(() => store.hydrate({ metadata_enhancement: { whisper_lyrics_enabled: true } }));
+    cards();
+    await waitFor(() =>
+      expect(
+        [...(input('whisper-lyrics-model') as unknown as HTMLSelectElement).options].map(
+          (o) => o.value,
+        ),
+      ).toEqual(['', 'small', 'large-v3']),
+    );
+    expect(input('whisper-lyrics-vad').checked).toBe(false);
+    fireEvent.change(input('whisper-lyrics-model'), { target: { value: 'large-v3' } });
+    fireEvent.change(input('whisper-lyrics-language'), { target: { value: 'it' } });
+    fireEvent.click(input('whisper-lyrics-vad'));
+    fireEvent.click(input('whisper-lyrics-separate'));
+    await waitFor(() => expect(store.hasPending()).toBe(false));
+    expect(saved()).toEqual({
+      metadata_enhancement: {
+        whisper_lyrics_model: 'large-v3',
+        whisper_lyrics_language: 'it',
+        whisper_lyrics_vad: true,
+        whisper_lyrics_separate: true,
+      },
+    });
+  });
+
+  it('a saved model or language the lists lack stays shown as saved', () => {
+    expect(whisperLyricsModelOptions(['small'], 'medium').map((o) => o.label)).toEqual([
+      'Automatic (the subtitle model)',
+      'small',
+      'medium (not downloaded)',
+    ]);
+    expect(whisperLyricsLanguageOptions('ca').at(-1)).toEqual({ value: 'ca', label: 'ca' });
+    expect(whisperLyricsLanguageOptions('it').filter((o) => o.value === 'it')).toHaveLength(1);
+  });
+});
+
+describe('Preferred script (Phase 10)', () => {
+  it('defaults to original and saves metadata_enhancement.preferred_script', async () => {
+    act(() => store.hydrate({ metadata_enhancement: {} }));
+    cards();
+    const sel = document.getElementById('preferred-script') as HTMLSelectElement;
+    expect(sel.value).toBe('original');
+    fireEvent.change(sel, { target: { value: 'romanised' } });
+    await act(() => store.flush());
+    expect(saved().metadata_enhancement).toEqual({ preferred_script: 'romanised' });
   });
 });

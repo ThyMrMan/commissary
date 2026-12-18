@@ -953,7 +953,17 @@ class PlexVideoSource:
                 poster_key = str(getattr(sel, "ratingKey", "")) or None
             except Exception:   # noqa: BLE001 - key read is best-effort
                 logger.debug("Plex: could not read new poster key for %s", server_id, exc_info=True)
-            return {"ok": True, "poster_key": poster_key}
+            # the item's thumb path after the upload: plex serves the new art under
+            # a new one, which soulsync's own pages have to follow (#2491)
+            thumb = None
+            try:
+                # the item's own metadata only, not a full reload with its children
+                data = self._server.query("/library/metadata/%d" % int(server_id))
+                node = data[0] if data is not None and len(data) else None
+                thumb = (node.attrib.get("thumb") if node is not None else None) or None
+            except Exception:   # noqa: BLE001 - best-effort, the cache is forgotten either way
+                logger.debug("Plex: could not read new thumb for %s", server_id, exc_info=True)
+            return {"ok": True, "poster_key": poster_key, "thumb": thumb}
         except Exception as e:   # noqa: BLE001 - surface any Plex/network error
             logger.exception("Plex: set_poster failed for %s", server_id)
             return {"ok": False, "error": str(e)}
@@ -1020,6 +1030,17 @@ class PlexVideoSource:
             return {"ok": True}
         except Exception as e:   # noqa: BLE001
             logger.exception("Plex: set_watched failed for %s", server_id)
+            return {"ok": False, "error": str(e)}
+
+    def set_progress(self, server_id, position_ms: int, duration_ms: int | None = None, kind: str = "movie") -> dict:
+        """Push a resume position (viewOffset) to Plex so Continue Watching stays in sync."""
+        try:
+            item = self._server.fetchItem(int(server_id))
+            pos = max(0, int(position_ms))
+            item.updateProgress(pos)
+            return {"ok": True}
+        except Exception as e:   # noqa: BLE001
+            logger.debug("Plex: set_progress failed for %s: %s", server_id, e)
             return {"ok": False, "error": str(e)}
 
     # Floor for a full watch-state read: lastViewedAt is set by playing (even
@@ -1783,6 +1804,26 @@ class JellyfinVideoSource:
             return {"ok": True}
         except Exception as e:   # noqa: BLE001
             logger.exception("Jellyfin: set_watched failed for %s", server_id)
+            return {"ok": False, "error": str(e)}
+
+    def set_progress(self, server_id, position_ms: int, duration_ms: int | None = None, kind: str = "movie") -> dict:
+        """Push a resume position to Jellyfin so Continue Watching stays in sync."""
+        import requests
+        base, headers = self._jf()
+        if not base:
+            return {"ok": False, "error": "Jellyfin not configured"}
+        try:
+            ticks = max(0, int(position_ms)) * 10_000
+            r = requests.post(
+                base + "/Sessions/Playing/Stopped",
+                headers=headers,
+                json={"ItemId": str(server_id), "PositionTicks": ticks},
+                timeout=15,
+            )
+            r.raise_for_status()
+            return {"ok": True}
+        except Exception as e:   # noqa: BLE001
+            logger.debug("Jellyfin: set_progress failed for %s: %s", server_id, e)
             return {"ok": False, "error": str(e)}
 
     # ── Collections (BoxSets; SoulSync-managed) ───────────────────────────────

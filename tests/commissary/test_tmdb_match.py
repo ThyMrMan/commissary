@@ -93,8 +93,12 @@ def test_the_worker_hands_over_the_rows_ids(db):
     class Client:
         enabled = True
 
-        def match(self, kind, title, year, known_id=None, external_ids=None):
+        def match(self, kind, title, year, known_id=None, imdb_id=None, tvdb_id=None, external_ids=None):
             seen.update(external_ids or {})
+            if tvdb_id is not None:
+                seen["tvdb_id"] = tvdb_id
+            if imdb_id is not None:
+                seen["imdb_id"] = imdb_id
             return None
 
     VideoEnrichmentWorker(db, "tmdb", Client()).process_one()

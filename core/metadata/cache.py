@@ -36,6 +36,91 @@ def refresh_cached_entity(source, entity_type, entity_id):
         _refresh_entities.reset(token)
 
 
+# ─── stale while revalidate ───────────────────────────────────────────
+#
+# an entity past its ttl used to be deleted on read, so the page that asked
+# waited on the provider. for the entities below, an expired row is served at
+# once and refreshed in the background instead (one thread, deduplicated,
+# politely paced, bypassing the cache so the client stores the fresh answer).
+# far past its ttl (STALE_GRACE x ttl) it's a miss as before, and so is any
+# source or key with no refresher (spotify stays out: its rate bans make a
+# background refresh a risk, not a help).
+
+_REFRESHERS = {
+    # (source, entity type): the client method that fetches and stores it
+    ('deezer', 'track'): 'get_track_details',
+    ('deezer', 'album'): 'get_album_metadata',
+    ('deezer', 'artist'): 'get_artist_info',
+    ('itunes', 'track'): 'get_track_details',
+    ('itunes', 'album'): 'get_album',
+    ('itunes', 'artist'): 'get_artist',
+}
+STALE_GRACE = 4
+_REFRESH_PACE_S = 0.5
+_REFRESH_QUEUE_MAX = 500
+
+_refresh_lock = threading.Lock()
+_refresh_pending: set = set()
+_refresh_queue: "list" = []
+_refresh_thread: Optional[threading.Thread] = None
+
+
+def can_refresh(source: str, entity_type: str, entity_id: str) -> bool:
+    """an expired row this cache can renew in the background (a plain id;
+    composite keys like '<id>_tracks' aren't a client call)"""
+    return (source, entity_type) in _REFRESHERS and str(entity_id).isdigit()
+
+
+def _client(source):
+    from core.metadata_service import get_client_for_source
+    return get_client_for_source(source)
+
+
+def _refresh_one(source: str, entity_type: str, entity_id: str) -> None:
+    client = _client(source)
+    method = getattr(client, _REFRESHERS[(source, entity_type)], None) if client else None
+    if method is None:
+        return
+    with refresh_cached_entity(source, entity_type, entity_id):
+        method(entity_id)
+
+
+def _refresh_loop() -> None:
+    global _refresh_thread
+    while True:
+        with _refresh_lock:
+            if not _refresh_queue:
+                _refresh_thread = None
+                return
+            key = _refresh_queue.pop(0)
+        try:
+            _refresh_one(*key)
+        except Exception as exc:  # noqa: BLE001 - the stale row stays and is served
+            logger.debug("background refresh of %s failed: %s", key, exc)
+        finally:
+            with _refresh_lock:
+                _refresh_pending.discard(key)
+        time.sleep(_REFRESH_PACE_S)
+
+
+def schedule_refresh(source: str, entity_type: str, entity_id: str) -> bool:
+    """queue a background renewal of one entity. False when it's already
+    queued, the queue is full, or there's no refresher for it"""
+    global _refresh_thread
+    if not can_refresh(source, entity_type, entity_id):
+        return False
+    key = (str(source), str(entity_type), str(entity_id))
+    with _refresh_lock:
+        if key in _refresh_pending or len(_refresh_queue) >= _REFRESH_QUEUE_MAX:
+            return False
+        _refresh_pending.add(key)
+        _refresh_queue.append(key)
+        if _refresh_thread is None:
+            _refresh_thread = threading.Thread(target=_refresh_loop, name="metadata-cache-refresh", daemon=True)
+            _refresh_thread.start()
+    return True
+
+
 def _name_key(name) -> str:
     """The catalogue's own name fold — indexed on ``lib2_artists.name_key``."""
     from core.library2.importer import normalize_name
@@ -222,11 +307,20 @@ class MetadataCache:
                 """, (source, entity_type, entity_id))
                 row = cursor.fetchone()
                 if row:
-                    # Inline TTL check — don't serve stale data
+                    # past its ttl: served while it's renewed in the background
+                    # when this cache can renew it, else a miss as before
                     try:
                         updated = datetime.fromisoformat(row['updated_at'])
                         age_days = (datetime.now() - updated).days
-                        if age_days > (row['ttl_days'] or 30):
+                        ttl = row['ttl_days'] or 30
+                        if age_days > ttl:
+                            if age_days <= ttl * STALE_GRACE and schedule_refresh(source, entity_type, entity_id):
+                                self._touch('metadata_cache_entities', (row['id'],))
+                                return json.loads(row['raw_json'])
+                            if age_days <= ttl * STALE_GRACE and (str(source), str(entity_type), str(entity_id)) \
+                                    in _refresh_pending:
+                                # already being renewed: the old answer until then
+                                return json.loads(row['raw_json'])
                             cursor.execute("DELETE FROM metadata_cache_entities WHERE id = ?", (row['id'],))
                             conn.commit()
                             return None
@@ -767,10 +861,15 @@ class MetadataCache:
             cursor = conn.cursor()
 
             # Entities
-            ids = [r[0] for r in cursor.execute("""
+            # a row the cache renews in the background is kept through its
+            # grace (STALE_GRACE x ttl), so a read can still serve it
+            renewable = " OR ".join(f"(source = '{src}' AND entity_type = '{kind}')"
+                                    for src, kind in _REFRESHERS)
+            ids = [r[0] for r in cursor.execute(f"""
                 SELECT id FROM metadata_cache_entities
-                WHERE julianday('now') - julianday(updated_at) > ttl_days
-            """).fetchall()]
+                WHERE julianday('now') - julianday(updated_at) >
+                      ttl_days * (CASE WHEN {renewable} THEN {STALE_GRACE} ELSE 1 END)
+            """).fetchall()]  # noqa: S608 - fixed names
             entity_count = _delete_ids_in_chunks(conn, 'metadata_cache_entities', ids)
 
             # Searches
@@ -1929,24 +2028,41 @@ class MetadataCache:
             logger.error(f"Genre explorer error: {e}")
             return []
 
-    def backfill_deezer_album_genres(self):
-        """One-time backfill: extract genres from raw_json for Deezer albums that have genres: '[]'.
+    #: the last metadata_cache_entities id the deezer genre backfill read. a
+    #: row it found no genres in has none to find next boot either
+    DEEZER_GENRE_BACKFILL_MARK = 'deezer_album_genre_backfill_last_id'
+
+    def backfill_deezer_album_genres(self, wait=None):
+        """Backfill: extract genres from raw_json for Deezer albums that have genres: '[]'.
         Deezer album API responses include genres in data.genres.data[].name but this wasn't
-        extracted in earlier versions. This parses the stored raw_json and updates the genres field."""
+        extracted in earlier versions. This parses the stored raw_json and updates the genres field.
+
+        #2613: it ran in full on every boot, during the library upgrade, and
+        its two scans took 18s and 67s while every page waited. it now waits
+        for the upgrade, reads only the rows added since the last run, and
+        skips the artist pass when no album changed."""
         try:
             db = self._get_db()
+            (wait or self._wait_for_library_upgrade)(db)
+            try:
+                since = int(db.get_metadata(self.DEEZER_GENRE_BACKFILL_MARK) or 0)
+            except (TypeError, ValueError):
+                since = 0
             conn = db._get_connection()
             try:
                 cursor = conn.cursor()
                 cursor.execute("""
                     SELECT id, raw_json FROM metadata_cache_entities
-                    WHERE source = 'deezer' AND entity_type = 'album'
+                    WHERE id > ? AND source = 'deezer' AND entity_type = 'album'
                       AND (genres IS NULL OR genres = '' OR genres = '[]')
                       AND raw_json IS NOT NULL
+                    ORDER BY id
                     LIMIT 50000
-                """)
+                """, (since,))
                 updated = 0
+                last_id = since
                 for row in cursor.fetchall():
+                    last_id = max(last_id, int(row['id']))
                     try:
                         raw = json.loads(row['raw_json'])
                         genre_names = []
@@ -1974,6 +2090,11 @@ class MetadataCache:
                         continue
                 conn.commit()
                 logger.info(f"Deezer album genre backfill: updated {updated} albums")
+                if last_id > since:
+                    db.set_metadata(self.DEEZER_GENRE_BACKFILL_MARK, str(last_id))
+                if updated == 0 and since:
+                    # no album got genres, so no artist has new ones to take
+                    return 0
 
                 # Phase 2: Propagate album genres to Deezer artist entities
                 # Match by artist_name or artist_id on album entities that have genres
@@ -2022,3 +2143,14 @@ class MetadataCache:
         except Exception as e:
             logger.error(f"Deezer genre backfill error: {e}")
             return 0
+
+    @staticmethod
+    def _wait_for_library_upgrade(db, poll_seconds: float = 60.0) -> None:
+        """hold a startup backfill while the library upgrade has the database"""
+        import time
+        try:
+            from core.library2.migration_gate import migration_required
+            while migration_required(db):
+                time.sleep(poll_seconds)
+        except Exception as e:  # noqa: BLE001 - an unknown state is not a reason to never run
+            logger.debug("library upgrade check failed: %s", e)

@@ -13,6 +13,7 @@ from core.settings import config_manager
 from core.downloads import decisions as _decisions
 from core.downloads.decisions import format_duration as _fmt_dur
 from core.downloads.soulseek_identity import match_track
+from core.matching_engine import _romanize_kana_only
 from core.imports.file_integrity import (
     _LONGER_VERSION_TOLERANCE_S,
     resolve_duration_tolerance,
@@ -328,15 +329,32 @@ def _never_clean_versions() -> bool:
 _ARTIST_FILLER_WORDS = frozenset({'the', 'and'})
 
 
+def _segment_words(segment) -> set:
+    """the words a path segment holds. a segment written only in kana also
+    holds its romaji, the way the scorer reads it (#2392): "ぬぬぬぬ" names
+    "nunununu"."""
+    words = set(matching_engine.normalize_string(segment).split())
+    romaji = _romanize_kana_only(segment)
+    if romaji:
+        words |= set(matching_engine.normalize_string(romaji).split())
+    return words
+
+
 def _artist_word_sets(artists, alias_words=()):
     """each artist name (and alias) as the set of words a path segment must
     hold to name them. filler words are not required, unless the name is
-    nothing else ("The The")."""
+    nothing else ("The The"). an artist written only in kana is also asked
+    for by its romaji, so a folder spelled "nunununu" names it (#2392)."""
     sets = []
     for artist_name in artists or ():
         words = set(matching_engine.normalize_string(artist_name).split())
         if words:
             sets.append((words - _ARTIST_FILLER_WORDS) or words)
+        romaji = _romanize_kana_only(str(artist_name or ''))
+        if romaji:
+            romaji_words = set(matching_engine.normalize_string(romaji).split())
+            if romaji_words:
+                sets.append((romaji_words - _ARTIST_FILLER_WORDS) or romaji_words)
     for words in alias_words or ():
         words = set(words)
         if words:
@@ -351,7 +369,7 @@ def _path_names_an_artist(filename, artist_word_sets) -> bool:
     for segment in re.split(r'[/\\]', filename or ''):
         if not segment:
             continue
-        seg_words = set(matching_engine.normalize_string(segment).split())
+        seg_words = _segment_words(segment)
         if seg_words and any(words.issubset(seg_words) for words in artist_word_sets):
             return True
     return False
@@ -675,6 +693,31 @@ def _release_artist_matches(expected_artists, candidate_artist):
         name = untagged
 
 
+def _youtube_handle_aliases(results, expected_artists) -> list:
+    """#2353: the @handles of channels named exactly like the artist, as more
+    names for them. "彩糸乃七" (@saishinonana) uploads the MV, and her topic
+    channel is "Saishinonana - Topic": the handle is the romanized name
+    musicbrainz doesn't know for a small artist. only a channel whose name IS
+    the artist can lend one, so another artist's topic channel never gets in.
+    every result counts, before any filter, so a rejected MV still lends it."""
+    wanted = {matching_engine.normalize_string(str(a or '')) for a in expected_artists or [] if a}
+    wanted.discard('')
+    wanted_raw = {str(a or '').strip().casefold() for a in expected_artists or [] if a}
+    handles = []
+    for r in results or ():
+        if getattr(r, 'username', None) != 'youtube':
+            continue
+        meta = getattr(r, '_source_metadata', None) or {}
+        channel = str(meta.get('channel') or '').strip()
+        handle = str(meta.get('channel_handle') or '').strip().lstrip('@')
+        if not channel or not handle:
+            continue
+        if channel.casefold() in wanted_raw or matching_engine.normalize_string(channel) in wanted:
+            if handle not in handles:
+                handles.append(handle)
+    return handles
+
+
 def _score_streaming_candidates(results, spotify_track, why=None):
     """Match-filter structured-metadata hits (YouTube, Tidal, torrent, …)."""
     source_label = results[0].username.replace('_dl', '').title()
@@ -694,6 +737,7 @@ def _score_streaming_candidates(results, spotify_track, why=None):
 
     scored = []
     _strict_duration_sources = {'tidal', 'qobuz', 'hifi', 'deezer_dl', 'amazon'}
+    _handle_aliases = _youtube_handle_aliases(results, expected_artists)
     for r in results:
         # Score using matching engine's generic scorer (same weights as Soulseek).
         if r.username in ('torrent', 'usenet'):
@@ -892,6 +936,7 @@ def _score_streaming_candidates(results, spotify_track, why=None):
                     _yt_aliases = list(_artist_aliases(expected_artists[0]) or [])
                 except Exception:
                     _yt_aliases = []
+                _yt_aliases += _handle_aliases
                 for _al in _yt_aliases:
                     _al_norm = matching_engine.normalize_string(str(_al or ''))
                     if not _al_norm:
@@ -1031,7 +1076,7 @@ def _artist_aliases(name):
 
 def _segments_name(filename, words) -> bool:
     for segment in re.split(r'[/\\]', str(filename or '')):
-        seg_words = set(matching_engine.normalize_string(segment).split()) if segment else set()
+        seg_words = _segment_words(segment) if segment else set()
         if seg_words and words.issubset(seg_words):
             return True
     return False
@@ -1149,16 +1194,22 @@ def _note_soulseek_quality_drops(before, after, client, why):
             not_quarantined = dropped
     clear = {id(r) for r in not_quarantined}
     try:
-        from core.downloads.size_limit import configured_limit, filter_music_candidates
-        size_ok = {id(r) for r in filter_music_candidates(list(not_quarantined))}
+        from core.downloads.size_limit import (
+            configured_limit, size_reject_reason, too_small_for_lossless)
         cap = configured_limit()
+        size_why = {id(r): size_reject_reason(r, cap=cap) for r in not_quarantined}
     except Exception:  # noqa: BLE001 - explanation only
-        size_ok, cap = clear, 0
+        size_why, cap = {}, 0
     for r in dropped:
         conf = getattr(r, 'confidence', None)
         if id(r) not in clear:
             _note(why, r, 'quarantined', "this exact file failed an earlier import", conf)
-        elif id(r) not in size_ok:
+        elif size_why.get(id(r)) == 'too_small':
+            kbps = too_small_for_lossless(r) or 0
+            _note(why, r, 'too_small',
+                  f"claims {str(getattr(r, 'quality', '') or '').upper()} but its size is only "
+                  f"{kbps:.0f} kbit/s: too small to be real lossless audio", conf)
+        elif size_why.get(id(r)) == 'too_large':
             size_mb = (getattr(r, 'size', 0) or 0) / 1_000_000
             _note(why, r, 'too_large', f"{size_mb:.0f} MB, over the {cap:g} MB/min limit", conf)
         else:

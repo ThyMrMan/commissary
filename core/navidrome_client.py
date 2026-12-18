@@ -562,9 +562,49 @@ class NavidromeClient(MediaServerBase):
         elif parsed.path.startswith('/api/navidrome/cover/'):
             cover_id = unquote(parsed.path[len('/api/navidrome/cover/'):])
         if cover_id:
+            # a fresh process (a repair worker) asks before anything connected:
+            # with no base url every navidrome cover failed quietly (#2383)
+            if not self.base_url:
+                try:
+                    self.ensure_connection()
+                except Exception as e:  # noqa: BLE001
+                    logger.debug("navidrome connect for a cover failed: %s", e)
             return self.build_cover_art_url(cover_id)
         url = self.image_url(thumb)
         return url if url and str(url).startswith(('http://', 'https://')) else None
+
+    def find_album_cover_ref(self, artist: str, album: str) -> Optional[str]:
+        """the cover reference of this album as navidrome has it now, in the
+        form the library stores ('/rest/getCoverArt?id=<album id>'), or None.
+
+        navidrome derives an album's id from its album-level tags, so a
+        re-tag (or navidrome's own rescan) can give the album a new id and
+        the stored one answers "Artwork not found" (error 70) for good. the
+        album is found again by its title and artist (#2383)."""
+        title = str(album or '').strip()
+        if not title or not self.ensure_connection():
+            return None
+        from core.text.normalize import normalize_for_comparison as norm
+        params = {'query': title, 'songCount': 0, 'artistCount': 0, 'albumCount': 25}
+        if self.music_folder_id:
+            params['musicFolderId'] = self.music_folder_id
+        try:
+            response = self._make_request('search3', params)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("navidrome album search failed for %r: %s", title, e)
+            return None
+        albums = ((response or {}).get('searchResult3') or {}).get('album') or []
+        want_title, want_artist = norm(title), norm(artist or '')
+        for found in albums:
+            if norm(found.get('name') or found.get('title') or '') != want_title:
+                continue
+            have_artist = norm(found.get('artist') or '')
+            # the same title by someone else is someone else's cover
+            if want_artist and have_artist and want_artist not in have_artist and have_artist not in want_artist:
+                continue
+            if found.get('id'):
+                return f"/rest/getCoverArt?id={found['id']}"
+        return None
 
     def build_cover_art_url(self, cover_id, size=None) -> Optional[str]:
         """Absolute, Subsonic-authenticated getCoverArt URL for ``cover_id``.
@@ -1048,18 +1088,32 @@ class NavidromeClient(MediaServerBase):
             logger.error(f"Error getting recently added albums from Navidrome: {e}")
             return []
 
-    def get_album_census(self) -> Optional[List[Dict[str, Any]]]:
+    def get_album_census(self, should_stop=None, on_page=None) -> Optional[List[Dict[str, Any]]]:
         """every album in the library (the selected music folder), as Navidrome
         lists them: raw getAlbumList2 entries with id, songCount and artistId.
         500 a page, so a 5,000-album library is 10 requests. None when a page
-        fails, so a short answer is never mistaken for a smaller library."""
+        fails, so a short answer is never mistaken for a smaller library.
+
+        ``should_stop`` is asked before every page (a stopped update gave up
+        only after the whole list: about 500 pages, up to two hours, on a
+        250k-album library); a stop answers None too. ``on_page(count)`` is
+        called after every page, the update's sign of life."""
         if not self.ensure_connection():
             return None
         albums: List[Dict[str, Any]] = []
+        seen: set = set()
         offset = 0
         page = 500
         while True:
-            params = {'type': 'alphabeticalByName', 'size': page, 'offset': offset}
+            if should_stop is not None and should_stop():
+                return None
+            # newest first, not alphabetical: Navidrome pays for the offset,
+            # and by name a page deep in a 250k-album list took 27s against
+            # 3s for the first one (8s by date): the census went from about
+            # three hours to under one. an album added meanwhile lands at the
+            # front and pushes the rest back, so it shows up twice (dropped
+            # below), never not at all
+            params = {'type': 'newest', 'size': page, 'offset': offset}
             if self.music_folder_id:
                 params['musicFolderId'] = self.music_folder_id
             response = self._make_request('getAlbumList2', params)
@@ -1068,7 +1122,15 @@ class NavidromeClient(MediaServerBase):
             batch = response.get('albumList2', {}).get('album', [])
             if not isinstance(batch, list):
                 batch = [batch] if batch else []
-            albums.extend(a for a in batch if isinstance(a, dict) and a.get('id'))
+            for a in batch:
+                if isinstance(a, dict) and a.get('id') and a['id'] not in seen:
+                    seen.add(a['id'])
+                    albums.append(a)
+            if on_page is not None:
+                try:
+                    on_page(len(albums))
+                except Exception as exc:  # noqa: BLE001 - a progress hook never stops the read
+                    logger.debug(f"census progress hook failed: {exc}")
             if len(batch) < page or offset > 1_000_000:
                 return albums
             offset += page

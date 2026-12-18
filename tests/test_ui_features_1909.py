@@ -48,7 +48,7 @@ def test_simple_is_what_the_thread_asked_for():
     playlists for plexamp. simple keeps discover, playlist sync and import
     (the inbox unmatched downloads wait in) on top of the core."""
     on = [fid for fid in uf.FEATURE_IDS if fid not in uf.PRESETS['simple']]
-    assert on == ['discover', 'playlists', 'import']
+    assert on == ['discover', 'charts', 'news', 'playlists', 'import']
     assert uf.PRESETS['full'] == []
 
 
@@ -59,6 +59,17 @@ def test_off_list_is_cleaned():
     assert uf.normalize_off(None) == []
     assert uf.normalize_off('not json') == []
     assert uf.normalize_off({'video': True}) == []
+
+
+def test_charts_and_news_hide_on_their_own_and_with_discover():
+    """the pills up top of discover. each one hides on its own, and hiding
+    discover takes all three, they live under it."""
+    assert uf.hidden_pages(['charts']) == ['charts']
+    assert uf.hidden_pages(['news']) == ['news']
+    assert uf.hidden_pages(['discover']) == ['discover', 'charts', 'news']
+    # a music-only setup keeps them, a video-only one drops them with discover
+    assert not {'charts', 'news'} & set(uf.off_from_purposes(['music']))
+    assert {'charts', 'news'} <= set(uf.off_from_purposes(['video']))
 
 
 def test_preset_detection():
@@ -208,9 +219,9 @@ def test_only_an_admin_sees_or_sets_the_background_pause(db):
     assert r.status_code == 403
 
     body = ca.get('/api/profiles/me/features').get_json()
-    assert set(body['background']) == {'podcasts', 'audiobooks'}
+    assert set(body['background']) == {'podcasts', 'audiobooks', 'video'}   # video too since #2523
     r = ca.post('/api/profiles/me/features/background', json={'feature': 'podcasts', 'paused': True})
     assert r.get_json()['background']['podcasts']['paused'] is True
     assert ca.post('/api/profiles/me/features/background',
-                   json={'feature': 'video', 'paused': True}).status_code == 400
+                   json={'feature': 'discover', 'paused': True}).status_code == 400
     ca.post('/api/profiles/me/features/background', json={'feature': 'podcasts', 'paused': False})

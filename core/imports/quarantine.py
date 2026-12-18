@@ -103,7 +103,54 @@ def entry_id_from_quarantined_filename(quarantined_filename: str) -> str:
     return _entry_id_from_filename(os.path.basename(quarantined_filename))
 
 
+# what get_quarantined_source_keys last read, and what it read it from. It
+# runs on every search's result filter (several per album while the wishlist
+# downloads), and each time it read every blocked row and parsed every sidecar
+# in the quarantine folder: 6,684 rows and ~270 JSON files on one install, a
+# good part of the album worker's time. A new block changes the table's count
+# or newest row and a new sidecar the folder's mtime, so either reads again
+# at once; the window only covers a sidecar edited in place.
+_SOURCE_KEYS_WINDOW = 300.0
+_source_keys_cache: Dict[str, Tuple[Any, float, frozenset]] = {}
+
+
+def _source_keys_fingerprint(quarantine_dir: str) -> Tuple[Any, ...]:
+    blocks: Any = None
+    try:
+        from database.music_database import MusicDatabase
+        with MusicDatabase()._get_connection() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*), MAX(rowid) FROM quarantine_source_blocks").fetchone()
+            blocks = (row[0], row[1]) if row is not None else None
+    except Exception:  # noqa: BLE001 - unknown: the read below decides
+        blocks = ("unknown", time.monotonic())
+    try:
+        st = os.stat(quarantine_dir) if quarantine_dir else None
+        folder = (st.st_mtime_ns, st.st_ino) if st is not None else None
+    except OSError:
+        folder = None
+    return (blocks, folder)
+
+
 def get_quarantined_source_keys(quarantine_dir: str) -> set:
+    """:func:`_read_quarantined_source_keys`, read again only when the blocks
+    table or the quarantine folder changed (or after ``_SOURCE_KEYS_WINDOW``).
+    Returns a fresh set the caller may change. Never raises."""
+    key = str(quarantine_dir or "")
+    try:
+        fingerprint = _source_keys_fingerprint(quarantine_dir)
+    except Exception:  # noqa: BLE001
+        return _read_quarantined_source_keys(quarantine_dir)
+    hit = _source_keys_cache.get(key)
+    now = time.monotonic()
+    if hit is not None and hit[0] == fingerprint and now - hit[1] < _SOURCE_KEYS_WINDOW:
+        return set(hit[2])
+    keys = _read_quarantined_source_keys(quarantine_dir)
+    _source_keys_cache[key] = (fingerprint, now, frozenset(keys))
+    return keys
+
+
+def _read_quarantined_source_keys(quarantine_dir: str) -> set:
     """Return a set of ``(username, filename)`` tuples for every Soulseek
     source that has been quarantined.
 
@@ -452,6 +499,44 @@ def _resolve_entry_paths(quarantine_dir: str, entry_id: str) -> Tuple[Optional[s
     return file_path, sidecar_path
 
 
+def entry_context(quarantine_dir: str, entry_id: str) -> Optional[Dict[str, Any]]:
+    """the import context saved with a quarantined file (None for a thin
+    sidecar). read by name, no folder listing (#1208)."""
+    if not entry_id or os.path.basename(entry_id) != entry_id or entry_id in ('.', '..'):
+        return None
+    sidecar_path = os.path.join(quarantine_dir, f"{entry_id}.json")
+    if not os.path.isfile(sidecar_path):
+        return None
+    try:
+        with open(sidecar_path, encoding="utf-8") as f:
+            sidecar = json.load(f)
+    except Exception:  # noqa: BLE001
+        return None
+    ctx = sidecar.get("context") if isinstance(sidecar, dict) else None
+    return ctx if isinstance(ctx, dict) else None
+
+
+def entry_track_info(quarantine_dir: str, entry_id: str) -> Optional[Dict[str, Any]]:
+    """the track a quarantined file was downloaded for (its sidecar's
+    ``context.track_info``), or None for a thin sidecar. read it before the
+    entry is deleted: the delete takes the sidecar with it."""
+    # the sidecar's name is the id: no folder listing (a delete of thousands
+    # would read the whole folder once per entry, #1208)
+    if not entry_id or os.path.basename(entry_id) != entry_id or entry_id in ('.', '..'):
+        return None
+    sidecar_path = os.path.join(quarantine_dir, f"{entry_id}.json")
+    if not os.path.isfile(sidecar_path):
+        return None
+    try:
+        with open(sidecar_path, encoding="utf-8") as f:
+            sidecar = json.load(f)
+    except Exception:  # noqa: BLE001 - an unreadable sidecar has no track to settle
+        return None
+    ctx = sidecar.get("context") if isinstance(sidecar, dict) else None
+    ti = ctx.get("track_info") if isinstance(ctx, dict) else None
+    return dict(ti) if isinstance(ti, dict) and ti.get("name") else None
+
+
 def delete_quarantine_entry(quarantine_dir: str, entry_id: str) -> bool:
     """Delete the quarantined file + sidecar for the given entry id.
 
@@ -473,6 +558,37 @@ def delete_quarantine_entry(quarantine_dir: str, entry_id: str) -> bool:
         except OSError as exc:
             logger.error("Failed to delete quarantine sidecar %s: %s", sidecar_path, exc)
     return removed
+
+
+def delete_quarantine_entries(quarantine_dir: str, entry_ids: List[str]) -> Tuple[int, int]:
+    """delete many entries with one folder listing: (deleted, missing).
+
+    one ``delete_quarantine_entry`` per id lists the whole folder each time,
+    so a few thousand ids read the folder a few thousand times."""
+    wanted = {str(e) for e in entry_ids if e}
+    files: Dict[str, str] = {}
+    if wanted and os.path.isdir(quarantine_dir):
+        for name in os.listdir(quarantine_dir):
+            if name.endswith(_QUARANTINE_SUFFIX):
+                entry_id = _entry_id_from_filename(name)
+                if entry_id in wanted:
+                    files.setdefault(entry_id, os.path.join(quarantine_dir, name))
+    deleted = missing = 0
+    for entry_id in entry_ids:
+        removed = False
+        for path in (files.pop(str(entry_id), None) if entry_id else None,
+                     os.path.join(quarantine_dir, f"{entry_id}.json") if entry_id else None):
+            if path and os.path.isfile(path):
+                try:
+                    os.remove(path)
+                    removed = True
+                except OSError as exc:
+                    logger.error("Failed to delete quarantine entry %s: %s", path, exc)
+        if removed:
+            deleted += 1
+        else:
+            missing += 1
+    return deleted, missing
 
 
 def _restore_filename(quarantined_filename: str, sidecar_original: Optional[str] = None) -> str:

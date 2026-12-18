@@ -3,12 +3,12 @@
  * songs, copy a mirror to My Playlists, and the Liked Songs cover.
  */
 
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { MirroredTrack } from '../-sync.mirrored';
 
-import { MirroredDetailModal, sortTracks, TRACK_SORTS } from './mirrored-detail-modal';
+import { MirroredDetailModal, sortedOrder, sortTracks, TRACK_SORTS } from './mirrored-detail-modal';
 import { LikedArt } from './playlist-art';
 
 const playPlaylist = vi.hoisted(() => vi.fn(async () => true));
@@ -124,6 +124,23 @@ describe('sort', () => {
     expect(screen.getByText('Back to custom order to drag tracks around')).toBeInTheDocument();
   });
 
+  it('#2511: reopening the playlist keeps the last sort', () => {
+    renderModal(MINE, EDITS);
+    fireEvent.change(screen.getByLabelText('Sort tracks'), { target: { value: 'artist' } });
+    cleanup();
+    renderModal(MINE, EDITS);
+    expect(screen.getByLabelText('Sort tracks')).toHaveValue('artist');
+    expect(titles()).toEqual(['Bravo', 'Charlie', 'alpha']);
+  });
+
+  it('#2511: a kept filter with nothing left in it is dropped, never an empty list', () => {
+    // a filter kept from before, for a status no row has any more
+    window.sessionStorage.setItem('soulsync.mirrored.filter.3', 'missing');
+    renderModal(MINE, EDITS);
+    expect(titles()).toEqual(['Charlie', 'alpha', 'Bravo']);
+    expect(window.sessionStorage.getItem('soulsync.mirrored.filter.3')).toBeNull();
+  });
+
   it('remove still takes the right track out of a sorted view', () => {
     const onRemoveTrack = vi.fn();
     renderModal(MINE, { ...EDITS, onRemoveTrack });
@@ -131,6 +148,30 @@ describe('sort', () => {
     // alpha is shown first but sits at position 2
     fireEvent.click(screen.getByLabelText('Remove alpha from this playlist'));
     expect(onRemoveTrack).toHaveBeenCalledWith(2);
+  });
+
+  it('#2374: a sorted view saves as the playlist order', () => {
+    const onReorder = vi.fn();
+    renderModal(MINE, { ...EDITS, onReorder });
+    fireEvent.change(screen.getByLabelText('Sort tracks'), { target: { value: 'title' } });
+    fireEvent.click(screen.getByText('Save as playlist order'));
+    // alpha sits at 2, Bravo at 3, Charlie at 1
+    expect(onReorder).toHaveBeenCalledWith([2, 3, 1]);
+    expect(screen.getByLabelText('Sort tracks')).toHaveValue('custom');
+  });
+
+  it('#2374: a mirror has nothing to save', () => {
+    renderModal({ name: 'Radar', source: 'spotify', tracks: TRACKS }, EDITS);
+    fireEvent.change(screen.getByLabelText('Sort tracks'), { target: { value: 'title' } });
+    expect(screen.queryByText('Save as playlist order')).toBeNull();
+  });
+
+  it('#2374: shuffled holds still for one seed and keeps every track once', () => {
+    const a = sortTracks(TRACKS, 'shuffle', 42).map((t) => t.track_name);
+    expect(sortTracks(TRACKS, 'shuffle', 42).map((t) => t.track_name)).toEqual(a);
+    const byText = (x?: string, y?: string) => String(x).localeCompare(String(y));
+    expect([...a].sort(byText)).toEqual(TRACKS.map((t) => t.track_name).sort(byText));
+    expect([...sortedOrder(TRACKS, 'shuffle', 7)].sort((x, y) => x - y)).toEqual([1, 2, 3]);
   });
 
   it('Liked Songs opens newest first', () => {
@@ -169,6 +210,7 @@ describe('sort', () => {
       'artist',
       'album',
       'duration',
+      'shuffle',
     ]);
   });
 });

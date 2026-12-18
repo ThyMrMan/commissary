@@ -21,6 +21,7 @@ import threading
 import time
 
 from utils.logging_config import get_logger
+from core.item_clock import ItemClock
 
 logger = get_logger("video_enrichment.backfill")
 
@@ -94,6 +95,9 @@ def _http_post_json(url, json_body, headers=None, timeout=12):
 class VideoBackfillWorker:
     is_ratings = False
     requires_key = False   # True for workers gated on an API key (vs a keyless toggle)
+
+    # timed, for the tasks view (core/item_clock.py)
+    current_item = ItemClock()
 
     def __init__(self, db, service, display_name, interval=1.0):
         self.db = db
@@ -200,9 +204,14 @@ class VideoBackfillWorker:
 
     # ── loop ──────────────────────────────────────────────────────────────────
     def _run(self):
+        from core.video import background_gate
         while not self.should_stop:
             if self.paused:
                 self._stop.wait(1.0)
+                continue
+            if background_gate.paused():
+                # nobody uses video and an admin paused it (#2523)
+                self._stop.wait(30.0)
                 continue
             if not self.enabled:
                 self._stop.wait(self.ENABLED_TTL)

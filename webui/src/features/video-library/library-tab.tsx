@@ -20,6 +20,7 @@ import { createPortal } from 'react-dom';
 import { ActionMenu, type ActionMenuItem } from '@/routes/artist-detail/-ui/action-menu';
 
 import type {
+  LeavingInfo,
   LibraryEpisode,
   LibraryFile,
   LibrarySeason,
@@ -29,6 +30,7 @@ import type {
   TitleLibrary,
 } from './types';
 
+import { AiSubtitlesDialog } from './ai-subtitles-dialog';
 import {
   type AcquisitionState,
   type ConsolidateState,
@@ -53,6 +55,7 @@ import {
   dateLabel,
   driveLabel,
   formatBytes,
+  languageName,
   rangeLabel,
   resolutionTone,
   runtimeLabel,
@@ -69,6 +72,7 @@ import {
   TitleHistoryDialog,
   UndoToast,
 } from './manage-dialogs';
+import { MarkersPanel } from './markers-editor';
 import s from './video-library.module.css';
 
 /** the page's own flows, which the tab borrows instead of re-implementing. */
@@ -247,6 +251,13 @@ export function Attention({ issues }: { issues: Issue[] }) {
   );
 }
 
+/** "French or German": the languages a profile asks for, in words */
+function listLanguages(codes: string[]): string {
+  const names = codes.map(languageName);
+  if (names.length <= 2) return names.join(' or ');
+  return `${names.slice(0, -1).join(', ')} or ${names[names.length - 1]}`;
+}
+
 /* ── one file ─────────────────────────────────────────────────────────────── */
 
 export interface FileActions {
@@ -255,6 +266,8 @@ export interface FileActions {
   onRename: (f: LibraryFile) => void;
   onDelete: (f: LibraryFile) => void;
   onSubtitles?: (f: LibraryFile) => void;
+  /** make subtitles with ai on the server (whisper) */
+  onAiSubtitles?: (f: LibraryFile) => void;
   /** search releases for this one title or episode */
   onUpgrade?: (f: LibraryFile) => void;
   /** a show's file can be handed to another episode */
@@ -273,6 +286,16 @@ function fileMenu(f: LibraryFile, a: FileActions): ActionMenuItem[] {
   }
   if (a.onSubtitles) {
     items.push({ key: 'subs', label: 'Search subtitles', onSelect: () => a.onSubtitles?.(f) });
+  }
+  // the page's file controls are the admin's; a member makes them in the player
+  if (a.onAiSubtitles && a.canManage) {
+    items.push({
+      key: 'ai-subs',
+      label: 'Make subtitles with AI…',
+      disabled: !reachable,
+      title: !reachable ? "SoulSync can't reach this file" : undefined,
+      onSelect: () => a.onAiSubtitles?.(f),
+    });
   }
   if (a.canManage) {
     items.push({
@@ -386,6 +409,26 @@ function folderTrail(path: string | null | undefined): string {
  * status, and the foot says where the file came from. two copies sit side by
  * side so they can be compared; the best one is outlined.
  */
+/** "Leaving Jan 3": the title is on the Leaving Soon list (#2503). watching
+ *  or starting it keeps it */
+export function LeavingFact({ leaving }: { leaving?: LeavingInfo | null }) {
+  if (!leaving) return null;
+  const day = new Date(leaving.leaves_at * 1000).toLocaleDateString(undefined, {
+    month: 'short',
+    day: 'numeric',
+  });
+  return (
+    <span
+      className={s.libFact}
+      data-tone="warn"
+      data-leaving=""
+      title={`On the Leaving Soon list${leaving.rule ? ` (${leaving.rule})` : ''}. Watching or starting it keeps it.`}
+    >
+      Leaving {day}
+    </span>
+  );
+}
+
 function FileCard({
   f,
   actions,
@@ -426,11 +469,17 @@ function FileCard({
                 {f.edition}
               </span>
             ) : null}
-            {f.best ? <span className={s.best}>Best copy</span> : null}
+            {f.best ? (
+              <span className={s.best}>{f.library ? `Best in ${f.library}` : 'Best copy'}</span>
+            ) : null}
             {extra && !f.best ? <span className={s.extra}>Extra copy</span> : null}
           </div>
           <div className={s.fileSub}>
-            {[formatBytes(f.size_bytes), runtimeLabel(f.runtime_seconds)]
+            {[
+              f.library ? `In ${f.library}` : '',
+              formatBytes(f.size_bytes),
+              runtimeLabel(f.runtime_seconds),
+            ]
               .filter(Boolean)
               .join(' · ')}
           </div>
@@ -456,6 +505,18 @@ function FileCard({
           <div className={s.status} data-tone="warn">
             <span className={s.statusDot} aria-hidden="true" />
             Below your quality target
+          </div>
+        ) : null}
+        {f.language_miss?.length ? (
+          // the file has none of the languages your profile asks for (#2366)
+          <div className={s.status} data-tone="warn" data-language-miss="">
+            <span className={s.statusDot} aria-hidden="true" />
+            <span>Not in {listLanguages(f.language_miss)}</span>
+            {actions.onUpgrade ? (
+              <button type="button" className={s.linkBtn} onClick={() => actions.onUpgrade?.(f)}>
+                Find one in {languageName(f.language_miss[0] ?? '')}
+              </button>
+            ) : null}
           </div>
         ) : null}
         {f.naming ? (
@@ -764,6 +825,7 @@ function MovieView({
   const [command, setCommand] = usePageCommands();
   const fresh = useFreshness('movie', data.id, reload);
   const [copies, setCopies] = useState(false);
+  const [aiSubs, setAiSubs] = useState(false);
   const [busy, setBusy] = useState(false);
   const best = data.files.find((f) => f.best) ?? data.files[0];
   const q = data.quality;
@@ -777,6 +839,7 @@ function MovieView({
       ? () => b.subtitleSearch?.('movie', data.id, data.title, '')
       : undefined,
     onUpgrade: b.manualSearch ? () => b.manualSearch?.('movie') : undefined,
+    onAiSubtitles: () => setAiSubs(true),
   };
 
   const upgrade = async () => {
@@ -899,6 +962,11 @@ function MovieView({
             {plural(data.files.length, 'copy', 'copies')} · {formatBytes(data.summary.size_bytes)}
             {data.copies.roots.length > 1 ? ` on ${data.copies.roots.length} drives` : ''}
           </span>
+          {(data.libraries?.length ?? 0) > 1 ? (
+            <span className={s.libFact} data-libraries="">
+              In {(data.libraries ?? []).map((l) => l.name).join(' and ')}
+            </span>
+          ) : null}
           <span className={s.libFact} data-tone={q.meets === false ? 'warn' : 'ok'}>
             {q.meets === false
               ? (q.reasons?.find((r) => !r.ok)?.text ?? `Below your ${q.cutoff_label} target`)
@@ -908,6 +976,7 @@ function MovieView({
       ) : (
         <span className={s.libFact}>No files on record for this movie.</span>
       )}
+      <LeavingFact leaving={data.leaving} />
       <span className={s.libDim}>{q.profile_name} profile</span>
       {data.summary.added_at ? (
         <span className={s.libDim}>Added {dateLabel(data.summary.added_at)}</span>
@@ -982,6 +1051,10 @@ function MovieView({
         <FileCards files={data.files} actions={actions} label="File" />
       </section>
 
+      {data.files.length ? (
+        <MarkersPanel kind="movie" itemId={data.id} canManage={data.can_manage} />
+      ) : null}
+
       <Extras kind="movie" id={data.id} extras={data.extras} />
 
       {fileDialogs}
@@ -1018,6 +1091,15 @@ function MovieView({
             setCopies(false);
             reload();
           }}
+        />
+      ) : null}
+      {aiSubs ? (
+        <AiSubtitlesDialog
+          kind="movie"
+          id={data.id}
+          title={data.title}
+          onClose={() => setAiSubs(false)}
+          onReady={reload}
         />
       ) : null}
     </div>
@@ -1324,6 +1406,7 @@ function ShowView({
         </span>
       ) : null}
       <span className={s.libFact}>{formatBytes(sm.size_bytes) || 'no files'}</span>
+      <LeavingFact leaving={data.leaving} />
       {sm.res_mix.length ? (
         <span className={s.libMix}>
           <span

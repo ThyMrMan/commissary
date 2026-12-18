@@ -309,7 +309,9 @@ def test_the_auto_cycle_runs_an_incremental_budgeted_sweep(monkeypatch):
     assert seen.get('max_rows') == 5000
 
 
-def test_auto_batches_ask_for_the_check_before_download():
+def test_every_wishlist_batch_asks_for_the_check_before_download():
+    """auto and manual alike (#2445): a run started by hand or through the
+    api has no cycle-start sweep, so its batches check before downloading"""
     rt = SimpleNamespace(
         logger=wp.logger, tasks_lock=__import__('threading').Lock(), download_batches={},
         current_time_fn=lambda: 0, album_bundle_executor=None,
@@ -323,7 +325,7 @@ def test_auto_batches_ask_for_the_check_before_download():
     rt.download_batches.clear()
     wp._run_wishlist_cycle(rt, playlist_id='wishlist', cycle='singles', tracks=tracks,
                            run_id='r', auto_initiated=False)
-    assert [b.get('check_owned_before_download') for b in rt.download_batches.values()] == [None]
+    assert [b.get('check_owned_before_download') for b in rt.download_batches.values()] == [True]
 
 
 def test_the_manual_match_index_answers_like_the_database(db):
@@ -356,3 +358,71 @@ def test_the_manual_match_index_answers_like_the_database(db):
     # one profile's index never answers for another profile
     assert db.get_manual_library_match(2, 'spotify', 'a1', '')
     assert index.get_manual_library_match(2, 'spotify', 'a1', '') is None
+
+
+def test_a_batch_stops_checking_at_its_time_budget_and_defers_the_rest(db, service, monkeypatch):
+    """dec 11: 6,800 tracks checked one by one at 3-6 s each kept a cycle
+    from its first download for hours. past the budget a track that still
+    needs its check is left in the wishlist, never sent unchecked"""
+    _seed_library(db, n_tracks=200, owned_titles=_owned_library((2, 30)))
+    _seed_wishlist(db, n=40, owned_at=(2, 30))
+    tracks = service.get_wishlist_tracks_for_download(profile_id=1)
+    now = [0.0]
+    checker = wp.BatchOwnedChecker(db, 1, tracks, 'plex', recheck_after_s=86_400,
+                                   budget_s=10.0, clock=lambda: now[0])
+    checked, deferred = [], []
+    for track in tracks:
+        if checker.should_defer(track):
+            deferred.append(track['spotify_track_id'])
+            continue
+        checker.check(track)
+        checked.append(track['spotify_track_id'])
+        now[0] += 1.0                      # one second a check
+    checker.finish()
+    assert len(checked) == 10 and len(deferred) == 30
+    assert 'sp2' not in _wishlist_ids(db)      # owned, reached in time
+    assert 'sp30' in _wishlist_ids(db)         # owned, deferred: still wished, not downloaded
+    assert checker.deferred == 30
+
+
+def test_checked_rows_are_stamped_as_the_batch_goes(db, service, monkeypatch):
+    """a restart mid-batch keeps what was already checked"""
+    monkeypatch.setattr(wp, "_OWNED_STAMP_EVERY", 5)
+    _seed_library(db, n_tracks=50)
+    _seed_wishlist(db, n=12, owned_at=())
+    tracks = service.get_wishlist_tracks_for_download(profile_id=1)
+    checker = wp.BatchOwnedChecker(db, 1, tracks, 'plex', recheck_after_s=86_400)
+    for track in tracks[:7]:
+        checker.check(track)
+    # no finish(): the batch was cut off here
+    stamped = {k for k, v in _stamps(db).items() if v}
+    assert len(stamped) == 5
+
+
+def test_no_budget_checks_everything():
+    checker = wp.BatchOwnedChecker.__new__(wp.BatchOwnedChecker)
+    checker._budget_s, checker._started = None, 0.0
+    assert checker.should_defer({'wishlist_id': 1}) is False
+
+
+def test_a_cycle_takes_the_least_tried_tracks_up_to_its_cap():
+    tracks = [{'id': i, 'retry_count': r} for i, r in enumerate([3, 0, 2, 0, 1, None])]
+    assert [t['id'] for t in wp.cap_cycle_tracks(tracks, 3)] == [1, 3, 5]
+    assert wp.cap_cycle_tracks(tracks, 0) is tracks
+    assert wp.cap_cycle_tracks(tracks, 10) is tracks
+
+
+def test_the_cycle_cap_defaults_and_reads_config(monkeypatch):
+    from core.settings import config_manager
+    monkeypatch.setattr(config_manager, "get", lambda key, default=None: default)
+    assert wp.max_tracks_per_cycle() == 300
+    monkeypatch.setattr(config_manager, "get", lambda key, default=None: "0")
+    assert wp.max_tracks_per_cycle() == 0
+    monkeypatch.setattr(config_manager, "get", lambda key, default=None: "junk")
+    assert wp.max_tracks_per_cycle() == 300
+
+
+def test_the_automatic_cycle_applies_the_cap():
+    import inspect
+    src = inspect.getsource(wp.process_wishlist_automatically)
+    assert "cap_cycle_tracks(wishlist_tracks, max_tracks_per_cycle())" in src

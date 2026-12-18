@@ -10,7 +10,7 @@
  * never a second delete path.
  */
 
-import { keepPreviousData, queryOptions } from '@tanstack/react-query';
+import { infiniteQueryOptions, keepPreviousData, queryOptions } from '@tanstack/react-query';
 
 import type { UserPlaylistTrack } from '@/features/playlists/user-playlists';
 
@@ -25,6 +25,7 @@ import {
   deleteLibraryV2Files,
   fetchLibraryV2FileDeletePreview,
   LIBRARY_V2_QUERY_KEY,
+  LIST_WINDOW,
   removeLibraryV2FileRecords,
 } from './-library-v2.api';
 
@@ -119,10 +120,46 @@ export function librarySongsQueryOptions(
   });
 }
 
+/** #2548: the Songs view, a page at a time as the user scrolls. the list
+ *  shown stays up while a new filter's first page loads */
+export function librarySongsListQueryOptions(profileId: number, search: LibrarySearch) {
+  const asked = songsParams({ ...search, page: 1 }, LIBRARY_PAGE_SIZE);
+  return infiniteQueryOptions({
+    queryKey: [...LIBRARY_V2_QUERY_KEY, 'songs', 'scroll', profileId, asked] as const,
+    initialPageParam: 1,
+    queryFn: ({ pageParam }) =>
+      readJson<LibrarySongsResponse>(
+        apiClient.get('library/v2/songs', {
+          searchParams: songsParams(search, LIBRARY_PAGE_SIZE, pageParam),
+        }),
+      ),
+    getNextPageParam: (last: LibrarySongsResponse) =>
+      last.pagination?.has_next ? last.pagination.page + 1 : undefined,
+    getPreviousPageParam: (first: LibrarySongsResponse) =>
+      first.pagination?.has_prev && first.pagination.page > 1
+        ? first.pagination.page - 1
+        : undefined,
+    // the last filter's list stays up while this one loads; the view shows
+    // only its first page then, never an old window under a new filter
+    placeholderData: keepPreviousData,
+    ...LIST_WINDOW,
+  });
+}
+
 /** The first PLAY_ALL_LIMIT songs of what the view shows, in its order. */
 export async function fetchSongsToPlay(search: LibrarySearch): Promise<LibrarySong[]> {
   const payload = await readJson<LibrarySongsResponse>(
     apiClient.get('library/v2/songs', { searchParams: songsParams(search, PLAY_ALL_LIMIT, 1) }),
+  );
+  if (payload.success === false) throw new Error(payload.error || 'Failed to load songs');
+  return payload.songs ?? [];
+}
+
+/** PLAY_ALL_LIMIT songs drawn from the whole library at random (the server's
+ *  shuffle: random ids, so it reaches every song, not only the first ones). */
+export async function fetchLibraryShuffle(): Promise<LibrarySong[]> {
+  const payload = await readJson<LibrarySongsResponse>(
+    apiClient.get('library/v2/songs/shuffle', { searchParams: { count: PLAY_ALL_LIMIT } }),
   );
   if (payload.success === false) throw new Error(payload.error || 'Failed to load songs');
   return payload.songs ?? [];
@@ -135,6 +172,61 @@ export async function fetchSongCopies(trackId: string | number): Promise<Library
   );
   if (payload.success === false) throw new Error(payload.error || "Couldn't load the copies");
   return payload.copies ?? [];
+}
+
+/** All matching song IDs across every page for the current filters (#2339). */
+export async function fetchMatchingSongIds(
+  search: LibrarySearch,
+): Promise<{ ids: number[]; total: number; capped: boolean }> {
+  const params: Record<string, string | number> = {};
+  if (search.q.trim()) params.search = search.q.trim();
+  if (search.letter && search.letter !== 'all') params.letter = search.letter;
+  if (search.dupes) params.dupes = 1;
+  if (search.quality) params.quality = search.quality;
+  const payload = await readJson<{
+    success?: boolean;
+    error?: string;
+    ids?: number[];
+    total?: number;
+    capped?: boolean;
+  }>(apiClient.get('library/v2/songs/ids', { searchParams: params }));
+  if (payload.success === false) throw new Error(payload.error || "Couldn't load matching songs");
+  return {
+    ids: payload.ids ?? [],
+    total: payload.total ?? 0,
+    capped: payload.capped === true,
+  };
+}
+
+export interface BulkSongDeleteResult {
+  success?: boolean;
+  error?: string;
+  deleted_count?: number;
+  files_deleted?: number;
+  files_failed?: number;
+  albums_removed?: number;
+  artists_removed?: number;
+  folders_removed?: number;
+  blacklisted?: number;
+}
+
+/** Bulk-delete selected song IDs with optional file deletion, blacklisting and cleanup (#2339). */
+export async function bulkDeleteSongsRequest(
+  ids: number[],
+  opts: { deleteFiles: boolean; blacklist: boolean },
+): Promise<BulkSongDeleteResult> {
+  const payload = await readJson<BulkSongDeleteResult>(
+    apiClient.post('library/v2/songs/bulk-delete', {
+      json: {
+        ids,
+        delete_files: opts.deleteFiles,
+        blacklist: opts.blacklist,
+        cleanup_empty: true,
+      },
+    }),
+  );
+  if (payload.success === false) throw new Error(payload.error || "Couldn't delete selected songs");
+  return payload;
 }
 
 /** Unwrap /api/library/v2/songs. */

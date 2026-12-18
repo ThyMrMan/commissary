@@ -39,9 +39,10 @@ from utils.logging_config import get_logger
 
 logger = get_logger("podcast_ingest_guard")
 
-# a feed is text. ten megabytes is far past the biggest real one and still small
-# enough that a hostile server cannot use it to exhaust memory.
-MAX_FEED_BYTES = 10 * 1024 * 1024
+# a feed is text, but a long-running show with full notes on every episode is
+# big: a real acast feed was 13 MB and refused at the old 10. forty is room for
+# those and still small enough that a hostile server cannot exhaust memory.
+MAX_FEED_BYTES = 40 * 1024 * 1024
 
 # an opml file is a list of urls, so it is smaller again.
 MAX_OPML_BYTES = 5 * 1024 * 1024
@@ -93,8 +94,11 @@ def _resolve(host: str) -> list:
     return [i[4][0] for i in infos]
 
 
-def check_url(url: str) -> Tuple[bool, str]:
+def check_url(url: str, allow_private: Optional[bool] = None) -> Tuple[bool, str]:
     """(ok, reason). reason is empty when ok is True and safe to show a user.
+
+    ``allow_private`` None reads the podcast setting; the news feeds pass
+    False, a lan feed is not something music news needs.
 
     Checked in the order a person would: is it a url at all, is it a scheme we
     fetch, does the name resolve, and is every address it resolves to on the
@@ -117,7 +121,7 @@ def check_url(url: str) -> Tuple[bool, str]:
     if not host:
         return False, "That URL has no host"
 
-    if _allow_private_hosts():
+    if _allow_private_hosts() if allow_private is None else allow_private:
         return True, ""
 
     # a bare ip needs no dns

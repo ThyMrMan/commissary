@@ -12,6 +12,8 @@ the UI falls back to numbered missing slots.
 
 from __future__ import annotations
 
+import re
+
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -114,6 +116,30 @@ def _entry_credit_source(entry: Mapping[str, Any]) -> Optional[str]:
     return None
 
 
+_CREDIT_SPLIT = re.compile(r"\s*,\s*|\s+&\s+")
+
+
+def _split_placeholder_credit(conn, names, album_primary_artist_id):
+    """Deezer sometimes credits one placeholder "artist" named after the whole
+    credit line ("MSR, KOTONOHOUSE, RANASOL & Machico", #2420). split it into
+    its names, without the placeholder's provider id, when it's clearly that:
+    one credit, its first name is the album's own artist, and the line is
+    more than that name. a real band named with commas or "&" (Crosby, Stills,
+    Nash & Young; Earth, Wind & Fire) is its album's artist or doesn't start
+    with it, so it never splits. the same list comes back when nothing splits"""
+    if len(names) != 1:
+        return names
+    name, _provider_id = names[0]
+    parts = [p.strip() for p in _CREDIT_SPLIT.split(str(name or "")) if p.strip()]
+    if len(parts) < 2:
+        return names
+    row = conn.execute("SELECT name FROM lib2_artists WHERE id=?", (album_primary_artist_id,)).fetchone()
+    primary = str((row[0] if row else "") or "").strip().casefold()
+    if not primary or primary == str(name).strip().casefold() or parts[0].casefold() != primary:
+        return names
+    return [(part, None) for part in dict.fromkeys(parts)]
+
+
 def _persist_track_artist_credits(
     conn, track_id: int, album_id: int, album_primary_artist_id: int,
     raw_artists: Any, *, credit_source: Optional[str] = None,
@@ -125,6 +151,10 @@ def _persist_track_artist_credits(
     already knows but mints no new rows — see :func:`_credits_may_mint_artists`.
     """
     names = _track_artist_credits(raw_artists)
+    split = _split_placeholder_credit(conn, names, album_primary_artist_id)
+    if split is not names:
+        # names without an id mint no rows: only artists the library knows link
+        names, may_create_artists = split, False
     if not names:
         conn.execute(
             "INSERT OR IGNORE INTO lib2_track_artists"
@@ -272,6 +302,42 @@ def _delete_track_row(conn, track_id: int) -> None:
     conn.execute("DELETE FROM lib2_wanted_tracks WHERE track_id=?", (track_id,))
     conn.execute("DELETE FROM lib2_track_artists WHERE track_id=?", (track_id,))
     conn.execute("DELETE FROM lib2_tracks WHERE id=?", (track_id,))
+
+
+_STRAY_SQL = """
+    SELECT t.id, t.title, t.track_number, COALESCE(t.disc_number, 1) AS disc_number
+      FROM lib2_tracks t
+      JOIN lib2_albums al ON al.id = t.album_id
+     WHERE t.album_id = ?
+       AND TRIM(COALESCE(al.musicbrainz_id, '')) <> ''
+       AND TRIM(COALESCE(t.musicbrainz_id, '')) = ''
+       AND NOT EXISTS (SELECT 1 FROM lib2_track_files f
+                        WHERE f.track_id = t.id AND COALESCE(f.file_state, 'active') <> 'deleted')
+       AND NOT EXISTS (SELECT 1 FROM lib2_monitor_rules r
+                        WHERE r.entity_type = 'track' AND r.entity_id = t.id
+                          AND r.monitored = 1 AND r.provenance = 'user_explicit')
+     ORDER BY COALESCE(t.disc_number, 1), t.track_number, t.id"""
+
+
+def stray_tracks(conn, album_id: int) -> List[dict]:
+    """songs an album holds that its release doesn't (#2569 follow-up, Storm's
+    compilation): rows left from earlier matches and downloads, sitting beside
+    the matched release's own tracks as a second track 1, a second track 2.
+    only on an album matched to a MusicBrainz release: a song with no
+    MusicBrainz id of its own, no file, and that you didn't heart yourself.
+    a song with a file or one you asked for is never one"""
+    return [dict(r) for r in conn.execute(_STRAY_SQL, (int(album_id),)).fetchall()]
+
+
+def remove_stray_tracks(conn, album_id: int, track_ids) -> int:
+    """remove the songs asked for that are still strays (checked again here,
+    so a row that got a file since the preview stays). does not commit"""
+    still = {int(r["id"]) for r in stray_tracks(conn, album_id)}
+    removed = 0
+    for tid in sorted({int(t) for t in track_ids or ()} & still):
+        _delete_track_row(conn, tid)
+        removed += 1
+    return removed
 
 
 def _trim_excess_fileless_tracks(conn, album_id: int, expected: int,

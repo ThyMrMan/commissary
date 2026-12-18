@@ -27,7 +27,8 @@ from core.imports.context import (
     is_real_provider_album_id,
     normalize_import_context,
 )
-from core.imports.collab_artist import collab_primary, library_has_artist, library_has_identified_artist
+from core.imports.collab_artist import collab_primary
+from core.library2.artist_lookup import credit_knowledge
 from core.imports.compilation import VARIOUS_ARTIST_NAMES
 from core.imports.library_names import library_names, swap_credit, swap_names
 from core.metadata.artist_resolution import resolve_track_artists
@@ -109,6 +110,15 @@ def _bounded_cache_set(cache, key, value, max_entries: int) -> None:
             cache.popitem(last=False)
 
 
+def _whole_count(value) -> Optional[int]:
+    """a positive song count, or None (a total can arrive as '12' or '3/12')"""
+    try:
+        count = int(str(value).split('/')[-1])
+    except (TypeError, ValueError):
+        return None
+    return count if count > 0 else None
+
+
 def _call_source_lookup(label: str, func, *args, **kwargs):
     # Timed: these lookups are where import post-processing silently stalls
     # when an upstream is sick or contended (measured 4m+/track against a
@@ -140,9 +150,14 @@ SOURCE_TAG_CONFIG = {
     "MUSICBRAINZ_RELEASEGROUPID": "musicbrainz.tags.release_group_id",
     "MUSICBRAINZ_ALBUMARTISTID": "musicbrainz.tags.album_artist_id",
     "MUSICBRAINZ_RELEASETRACKID": "musicbrainz.tags.release_track_id",
+    "MUSICBRAINZ_WORKID": "musicbrainz.tags.work_id",
+    "MUSICBRAINZ_LABELID": "musicbrainz.tags.label_id",
+    "ACOUSTID_ID": "acoustid.tags.id",
     "RELEASETYPE": "musicbrainz.tags.release_type",
     "ORIGINALDATE": "musicbrainz.tags.original_date",
     "ORIGINALYEAR": "musicbrainz.tags.original_date",
+    "ORIGINALALBUM": "musicbrainz.tags.original_album",
+    "DISCSUBTITLE": "musicbrainz.tags.disc_subtitle",
     "DATE": "musicbrainz.tags.release_date",
     "LABEL": "musicbrainz.tags.label",
     "ARTISTSORT": "musicbrainz.tags.artist_sort",
@@ -158,6 +173,7 @@ SOURCE_TAG_CONFIG = {
     "ASIN": "musicbrainz.tags.asin",
     "DEEZER_TRACK_ID": "deezer.tags.track_id",
     "DEEZER_ARTIST_ID": "deezer.tags.artist_id",
+    "DEEZER_ALBUM_ID": "deezer.tags.album_id",
     "JIOSAAVN_TRACK_ID": "jiosaavn.tags.track_id",
     "JIOSAAVN_ARTIST_ID": "jiosaavn.tags.artist_id",
     "JIOSAAVN_ALBUM_ID": "jiosaavn.tags.album_id",
@@ -183,10 +199,15 @@ ID3_TAG_MAP = {
     "MUSICBRAINZ_RELEASEGROUPID": ("TXXX", "MusicBrainz Release Group Id"),
     "MUSICBRAINZ_ALBUMARTISTID": ("TXXX", "MusicBrainz Album Artist Id"),
     "MUSICBRAINZ_RELEASETRACKID": ("TXXX", "MusicBrainz Release Track Id"),
+    "MUSICBRAINZ_WORKID": ("TXXX", "MusicBrainz Work Id"),
+    "MUSICBRAINZ_LABELID": ("TXXX", "MusicBrainz Label Id"),
+    "ACOUSTID_ID": ("TXXX", "Acoustid Id"),
     "RELEASETYPE": ("TXXX", "MusicBrainz Album Type"),
     "RELEASESTATUS": ("TXXX", "MusicBrainz Album Status"),
     "RELEASECOUNTRY": ("TXXX", "MusicBrainz Album Release Country"),
     "ORIGINALDATE": ("TDOR", None),
+    "ORIGINALALBUM": ("TOAL", None),
+    "DISCSUBTITLE": ("TSST", None),
     "MEDIA": ("TMED", None),
     "ARTISTS": ("TXXX", "Artists"),
     "ORIGINALYEAR": ("TXXX", "originalyear"),
@@ -210,6 +231,9 @@ MP4_TAG_MAP = {
     "MUSICBRAINZ_RELEASEGROUPID": "MusicBrainz Release Group Id",
     "MUSICBRAINZ_ALBUMARTISTID": "MusicBrainz Album Artist Id",
     "MUSICBRAINZ_RELEASETRACKID": "MusicBrainz Release Track Id",
+    "MUSICBRAINZ_WORKID": "MusicBrainz Work Id",
+    "MUSICBRAINZ_LABELID": "MusicBrainz Label Id",
+    "ACOUSTID_ID": "Acoustid Id",
     "RELEASETYPE": "MusicBrainz Album Type",
     "RELEASESTATUS": "MusicBrainz Album Status",
     "RELEASECOUNTRY": "MusicBrainz Album Release Country",
@@ -502,6 +526,44 @@ def _process_musicbrainz_source(pp: dict, metadata: dict, cfg, runtime, track_ti
     if artist_result and artist_result.get("mbid"):
         pp["artist_mbid"] = artist_result["mbid"]
         pp["id_tags"]["MUSICBRAINZ_ARTIST_ID"] = pp["artist_mbid"]
+    # Phase 10: when preferred_script is english or romanised, resolve MusicBrainz
+    # artist aliases (with locale + primary) and apply the preferred script name
+    # before on_resolved writes core tags.
+    if pp.get("artist_mbid") and hasattr(mb_service, "resolve_artist_aliases_detailed"):
+        try:
+            from core.metadata.script_preference import (
+                get_preferred_script,
+                normalize_script_preference,
+                select_preferred_name,
+            )
+            raw_pref = cfg.get("metadata_enhancement.preferred_script", None) if cfg else None
+            pref_script = (
+                normalize_script_preference(raw_pref)
+                if raw_pref is not None
+                else get_preferred_script()
+            )
+            if pref_script in ("english", "romanised"):
+                detailed_aliases = mb_service.resolve_artist_aliases_detailed(pp["artist_mbid"])
+                if detailed_aliases:
+                    cur_artist = metadata.get("artist") or track_artist_name
+                    chosen = select_preferred_name(
+                        cur_artist, aliases=detailed_aliases, preference=pref_script
+                    )
+                    if chosen and chosen != cur_artist:
+                        metadata["artist"] = chosen
+                        if metadata.get("_artists_list"):
+                            metadata["_artists_list"] = [
+                                chosen if a == cur_artist else a for a in metadata["_artists_list"]
+                            ]
+                        if metadata.get("album_artist") == cur_artist:
+                            metadata["album_artist"] = chosen
+                        if metadata.get("_album_artists_list"):
+                            metadata["_album_artists_list"] = [
+                                chosen if a == cur_artist else a
+                                for a in metadata["_album_artists_list"]
+                            ]
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Preferred script alias resolution skipped: %s", exc)
     # §2.4 gating: when MusicBrainz's own artist lookup came back
     # empty, pp["artist_mbid"] can only have been seeded by the
     # depot consult (a promoted artist MBID) — and it GATES the
@@ -609,7 +671,11 @@ def _process_musicbrainz_source(pp: dict, metadata: dict, cfg, runtime, track_ti
                             if b_res and b_res[0].get("id"):
                                 release_mbid = b_res[0]["id"]
                         if not release_mbid:
-                            rc_result = _call_source_lookup("MusicBrainz release", mb_service.match_release, album_name_for_mb, artist_name)
+                            # the synced release's song count tells same-titled
+                            # releases apart (a digital album and its vinyl, #2475)
+                            rc_result = _call_source_lookup("MusicBrainz release", mb_service.match_release,
+                                                            album_name_for_mb, artist_name,
+                                                            track_count=_whole_count(metadata.get("total_tracks")))
                             if rc_result and rc_result.get("mbid"):
                                 release_mbid = rc_result["mbid"]
 
@@ -708,7 +774,10 @@ def _process_musicbrainz_source(pp: dict, metadata: dict, cfg, runtime, track_ti
         if _rel_ac:
             _rel_parts = []
             for _c in _rel_ac:
-                _cname = (_c.get("artist") or {}).get("name") or _c.get("name") or ""
+                # the name the release is credited under, same as the leak
+                # check below. the artist's own name (铁痕电台-MSR) split the
+                # album from tracks tagged "Metal Scar Radio" (#2389)
+                _cname = _c.get("name") or (_c.get("artist") or {}).get("name") or ""
                 if _cname:
                     _rel_parts.append(_cname + (_c.get("joinphrase") or ""))
             _rel_artist = "".join(_rel_parts).strip()
@@ -720,8 +789,14 @@ def _process_musicbrainz_source(pp: dict, metadata: dict, cfg, runtime, track_ti
             # "Duquesa & Jovem Dex"), the primary source chose the release's
             # primary artist on purpose, and #1510's sort names follow it:
             # replacing it with the whole credit dropped ALBUMARTISTSORT.
-            _rel_names = {str((_c.get("artist") or {}).get("name") or _c.get("name") or "").casefold()
-                          for _c in _rel_ac}
+            # both the name the release is credited under and the artist's own
+            # name count. an artist filed under another script (铁痕电台-MSR,
+            # credited "Metal Scar Radio") read as a leak and lost the right
+            # album artist (#2389)
+            _rel_names = {str(_n).casefold()
+                          for _c in _rel_ac
+                          for _n in (_c.get("name"), (_c.get("artist") or {}).get("name"))
+                          if _n}
             if _rel_artist and _rel_artist.casefold() != "various artists":
                 _leaked = (_cur_tr and _cur_aa.casefold() == _cur_tr.casefold()
                            and _cur_tr.casefold() not in _rel_names
@@ -733,7 +808,10 @@ def _process_musicbrainz_source(pp: dict, metadata: dict, cfg, runtime, track_ti
         # the album context names more than one) — or is left out entirely
         # when no credit matches, instead of sorting under the whole credit.
         album_names = _primary_album_names
-        pp["id_tags"].update(release_tags(release_detail, album_artist_names=album_names or None))
+        rel_tags = release_tags(release_detail, album_artist_names=album_names or None)
+        pp["id_tags"].update(rel_tags)
+        if "MUSICBRAINZ_ALBUMCOMMENT" not in rel_tags:
+            pp.setdefault("clear_tags", set()).add("MUSICBRAINZ_ALBUMCOMMENT")
         # Recording details must correspond to the final release recording,
         # not the earlier name-search result (which can be a different version).
         if pp["recording_mbid"]:
@@ -758,6 +836,8 @@ def _process_musicbrainz_source(pp: dict, metadata: dict, cfg, runtime, track_ti
             # fetched recording dict; no extra lookup needed.
             if recording_disambiguation:
                 pp["id_tags"]["MUSICBRAINZ_TRACKCOMMENT"] = recording_disambiguation
+            elif final_recording:
+                pp.setdefault("clear_tags", set()).add("MUSICBRAINZ_TRACKCOMMENT")
 
     # Genre fallback chain: most MusicBrainz recordings don't carry genres at
     # the track level, but releases and artists usually do. If the recording
@@ -1577,7 +1657,8 @@ def _process_metasync_depot_source(pp: dict, metadata: dict, cfg, runtime,
             _mark("album", album_sid, "genres", genres)
         if artist_sid:
             _mark("artist", artist_sid, "genres", genres)
-        pp["depot_genres"] = genres[:5]
+        # every one: the one Max genres cut comes after roll-up (#2373)
+        pp["depot_genres"] = list(genres)
 
     if marks:
         logger.info("MetaSync depot promoted %d field(s) for '%s'",
@@ -1657,13 +1738,28 @@ def _lastfm_artist_genre_fallback(lf_client, artist_name: str, cfg) -> list[str]
             if matched and norm not in seen:
                 seen.add(norm)
                 genres.append(matched)
-            if len(genres) >= 5:
+            if len(genres) >= _max_genres(cfg):
                 break
     # Cache even empty results (negative caching) so a Last.fm outage or an
     # artist with no valid genres doesn't re-hit the network per track.
     with lfm_artist_tags_cache_lock:
         _bounded_cache_set(lfm_artist_tags_cache, cache_key, list(genres), _LFM_ARTIST_TAGS_CACHE_MAX_ENTRIES)
     return genres
+
+
+def _max_genres(cfg) -> int:
+    """the one Max genres limit (#2373, core/genre_tree.py)"""
+    from core.genre_tree import max_genres
+    return max_genres(cfg)
+
+
+def _with_holiday_genre(genres: list[str], metadata: dict) -> list[str]:
+    """#2332: "Holiday" added when the setting is on and this is holiday
+    music, so Navidrome and AudioMuse can filter it too. off: unchanged"""
+    from core.holiday_music import tag_genres
+    meta = metadata if isinstance(metadata, dict) else {}
+    return tag_genres(list(genres), {"title": meta.get("title"), "album": meta.get("album"),
+                                     "artist": meta.get("album_artist") or meta.get("artist")})
 
 
 def _write_genre_frame(audio_file, genres: list[str], cfg, symbols, source: str = "merged") -> None:
@@ -1786,23 +1882,63 @@ def _guests_missing_from_title(title, featured) -> list:
             if not re.search(r"(?<!\w)" + re.escape(g) + r"(?!\w)", bracketed, re.IGNORECASE)]
 
 
+def _names_cover(names, wanted) -> bool:
+    """every name in ``wanted`` is in ``names``, case and accents aside."""
+    from core.text.fold import fold_title
+    have = {fold_title(str(n), drop_brackets=False) for n in names if n}
+    need = {fold_title(str(n), drop_brackets=False) for n in wanted if n}
+    need.discard("")
+    return bool(need) and need <= have
+
+
+def _adds_featuring(title, base) -> bool:
+    """``title`` is ``base`` with a featuring credit on the end."""
+    title, base = str(title or ""), str(base or "").strip()
+    if not base or not title.casefold().startswith(base.casefold()):
+        return False
+    return _title_has_featuring(title[len(base):])
+
+
 def _apply_metadata_reference(metadata: dict, reference: dict) -> None:
     """a metadata reference (a release the person pointed this file at)
     overrides the names and numbers. an artist it replaces takes the list
     written beside it too: the per-artist list (TXXX:Artists, ARTISTS, an
     M4A's artist atom) went on naming the artists the reference had replaced."""
+    # the library row is made from the primary artist first, its guests show
+    # up later. when the import's own list already names every artist the
+    # reference does, the import's list is the fuller one, so it stays (#2388)
+    ref_artists = [a for a in (reference.get('artists_list') or []) if a] or (
+        [reference['track_artist']] if reference.get('track_artist') else [])
+    # an artist the user set by hand stays theirs: a re-download must not
+    # bring back a guest they took off
+    hand_set = set(reference.get('_manual_fields') or {}) & {'track_artist', 'artists_list'}
+    keep_import_artists = bool(ref_artists) and not hand_set and _names_cover(
+        metadata.get('_artists_list') or [], ref_artists)
     for key, ref_key in (('title', 'title'), ('artist', 'track_artist'), ('album', 'album_title'),
                          ('album_artist', 'artist_name')):
+        if key == 'artist' and keep_import_artists:
+            continue
+        if key == 'title' and keep_import_artists and _adds_featuring(
+                metadata.get('title'), reference.get('title')):
+            # feat in title moved those kept guests into the title
+            continue
         if reference.get(ref_key):
             metadata[key] = reference[ref_key]
-    if reference.get('track_artist'):
-        metadata['_artists_list'] = [reference['track_artist']]
+    if ref_artists and not keep_import_artists:
+        # one entry per artist, not the library's joined credit as one name
+        metadata['_artists_list'] = list(ref_artists)
     if reference.get('artist_name'):
         metadata['_album_artists_list'] = [reference['artist_name']]
+    disc_number = reference.get('disc_number') or metadata['disc_number']
+    total_discs = reference.get('total_discs') or metadata.get('total_discs')
+    # the library knows a total only once every song of the edition is on it,
+    # which a partly owned album usually isn't at import time (#2474). the
+    # import's own count is the whole album's, so it only stands in on disc 1
+    # of an album with no second disc known
+    total_tracks = reference.get('track_count') or (
+        metadata.get('total_tracks') if (total_discs or 1) == 1 and (disc_number or 1) == 1 else None)
     metadata.update(track_number=reference.get('track_number') or metadata['track_number'],
-                    total_tracks=reference.get('track_count'),
-                    disc_number=reference.get('disc_number') or metadata['disc_number'],
-                    total_discs=reference.get('total_discs') or metadata.get('total_discs'))
+                    total_tracks=total_tracks, disc_number=disc_number, total_discs=total_discs)
 
 
 def _write_embedded_metadata(audio_file, metadata: dict, pp: dict, cfg, symbols):
@@ -1844,10 +1980,19 @@ def _write_embedded_metadata(audio_file, metadata: dict, pp: dict, cfg, symbols)
     written = []
     release_year = pp["release_year"]
 
-    from core.metadata.musicbrainz_tags import write_tag
+    from core.metadata.musicbrainz_tags import remove_tag, write_tag
     for tag_name, value in filtered_tags.items():
         write_tag(audio_file, tag_name, value, symbols)
         written.append(tag_name)
+    # #2350: Clear stale disambiguation tags when retagging onto a MusicBrainz
+    # release/recording that has no disambiguation comment.
+    for tag_name in (pp.get("clear_tags") or ()):
+        if tag_name in filtered_tags:
+            continue
+        config_path = SOURCE_TAG_CONFIG.get(tag_name)
+        if config_path and not _tag_enabled(cfg, config_path):
+            continue
+        remove_tag(audio_file, tag_name, symbols)
     if filtered_tags.get("DATE"):
         metadata["date"] = str(filtered_tags["DATE"])
 
@@ -1949,8 +2094,11 @@ def _write_embedded_metadata(audio_file, metadata: dict, pp: dict, cfg, symbols)
                 if key and key not in seen:
                     seen.add(key)
                     merged.append(_genre_case(genre))
-                if len(merged) >= 5:
+                # the one Max genres (#2373), after roll-up and duplicates,
+                # before Holiday so the limit never cuts it
+                if len(merged) >= _max_genres(cfg):
                     break
+            merged = _with_holiday_genre(merged, metadata)
             if merged:
                 _write_genre_frame(audio_file, merged, cfg, symbols)
         elif cfg.get("lastfm.tags.artist_genre_fallback", False):
@@ -1973,8 +2121,9 @@ def _write_embedded_metadata(audio_file, metadata: dict, pp: dict, cfg, symbols)
                     if key and key not in seen:
                         seen.add(key)
                         merged_fallback.append(_genre_case(genre))
-                    if len(merged_fallback) >= 5:
+                    if len(merged_fallback) >= _max_genres(cfg):
                         break
+                merged_fallback = _with_holiday_genre(merged_fallback, metadata)
                 if merged_fallback:
                     _write_genre_frame(audio_file, merged_fallback, cfg, symbols, source="fallback")
 
@@ -2045,6 +2194,12 @@ def _write_embedded_metadata(audio_file, metadata: dict, pp: dict, cfg, symbols)
 
 def _update_album_year_in_database(db, metadata: dict, release_year) -> None:
     if db is None:
+        return
+    # no year found for the release: nothing to write (int(None) was logged
+    # as an error for every such import)
+    try:
+        release_year = int(release_year)
+    except (TypeError, ValueError):
         return
 
     try:
@@ -2708,6 +2863,21 @@ def extract_source_metadata(context: dict, artist: dict, album_info: dict) -> di
                                 len(all_artists), len(upgraded), upgraded,
                             )
                             all_artists = upgraded
+                            # #2486: the full list, with deezer's ids, for the
+                            # library's credits (autolink adds the guests the
+                            # library is missing; the tags alone had them)
+                            from core.deezer_client import contributor_names
+                            raw = (full.get("raw_data") or {}).get("contributors") or []
+                            credits, seen = [], set()
+                            for c in raw if isinstance(raw, list) else []:
+                                if isinstance(c, dict) and c.get("id") and c.get("name") \
+                                        and str(c["id"]) not in seen:
+                                    seen.add(str(c["id"]))
+                                    credits.append({"id": str(c["id"]), "name": str(c["name"])})
+                            if len(credits) > 1 and contributor_names(raw, "") == [c["name"] for c in credits]:
+                                context["_source_track_credits"] = {
+                                    "source": "deezer", "track_id": str(source_ids["track_id"]),
+                                    "artists": credits}
             except Exception as e:
                 logger.debug("Deezer contributors upgrade failed: %s", e)
 
@@ -2858,7 +3028,7 @@ def extract_source_metadata(context: dict, artist: dict, album_info: dict) -> di
         primary = collab_primary(
             raw_album_artist, context_artists, _track_artists,
             known_names=[n for n in (artist_dict.get("name"), *(all_artists or [])) if n],
-            library_has=library_has_artist, library_knows=library_has_identified_artist)
+            **credit_knowledge())
         if primary:
             raw_album_artist = primary
         elif len(context_artists) == 1 and ("," in raw_album_artist or " & " in raw_album_artist):
@@ -2999,13 +3169,15 @@ def extract_source_metadata(context: dict, artist: dict, album_info: dict) -> di
     if genres:
         from core.genre_filter import filter_genres
 
+        # every source genre goes in: cutting to the first 2 before the
+        # filter lost the ones that would have rolled up (#2373)
         filtered = filter_genres(
-            list(genres[:2]),
+            list(genres),
             cfg,
             artist_names=[metadata.get("artist"), metadata.get("album_artist")],
         )
         if filtered:
-            metadata["genre"] = ", ".join(filtered)
+            metadata["genre"] = ", ".join(filtered[:_max_genres(cfg)])
 
     if batch_album_distrusted:
         # m1 (#1567): never take artwork from the poisoned batch — neither the

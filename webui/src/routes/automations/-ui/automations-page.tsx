@@ -10,6 +10,7 @@ import {
   AUTOMATIONS_QUERY_KEY,
   automationsActivityQueryOptions,
   automationsListQueryOptions,
+  automationsOutboxQueryOptions,
   automationBlocksQueryOptions,
   automationsMasterQueryOptions,
   automationsProgressQueryOptions,
@@ -18,6 +19,7 @@ import {
   deleteAutomation,
   duplicateAutomation,
   regroupAutomations,
+  replayNote,
   runAutomation,
   setAutomationsMaster,
   toggleAutomation,
@@ -61,7 +63,7 @@ import { GroupDropdown } from './group-dropdown';
 export function AutomationsPage({ side = 'music' }: { side?: AutomationsSide }) {
   useReactPageShell('automations', side === 'video' ? '?media=video' : undefined);
 
-  const { profileId } = useProfile();
+  const { profileId, isAdmin } = useProfile();
   const search = Route.useSearch();
   const navigate = useNavigate({ from: Route.fullPath });
 
@@ -71,6 +73,8 @@ export function AutomationsPage({ side = 'music' }: { side?: AutomationsSide }) 
   // reads it too: `last_error` alone forgets a failure after one clean run.
   const activityQuery = useQuery(automationsActivityQueryOptions(profileId, side));
   const masterQuery = useQuery(automationsMasterQueryOptions());
+  // the notes that didn't go out: retrying and dead, with the reason
+  const outboxQuery = useQuery(automationsOutboxQueryOptions(profileId, side));
   // Live run state, merged from the socket mirror. Not query-cached: it is a
   // stream of transient frames, not a resource with a canonical server copy.
   //
@@ -100,12 +104,25 @@ export function AutomationsPage({ side = 'music' }: { side?: AutomationsSide }) 
   }, [queryClient]);
   const fail = (error: Error) => window.showToast?.(`Error: ${error.message}`, 'error');
 
+  const replay = useMutation({
+    mutationFn: (id: number) => replayNote(id),
+    onSuccess: async () => {
+      window.showToast?.('Sending it again', 'success');
+      await refresh();
+    },
+    onError: fail,
+  });
+
   const toggle = useMutation({
-    mutationFn: (a: Automation) => toggleAutomation(a.id),
+    mutationFn: (a: Automation) => toggleAutomation(a.id, !a.enabled),
     // Silent on success, as the vanilla toggle was — the switch itself is the
     // feedback, and a toast per flick would be noise.
     onSuccess: () => refresh(),
-    onError: fail,
+    // a slow answer may still have landed: show what the server has now (#2582)
+    onError: (error: Error) => {
+      fail(error);
+      void refresh();
+    },
   });
 
   const run = useMutation({
@@ -492,6 +509,10 @@ export function AutomationsPage({ side = 'music' }: { side?: AutomationsSide }) 
               loading={activityQuery.isPending}
               automations={automations}
               onShowHistory={showHistory}
+              outbox={outboxQuery.data}
+              canReplay={isAdmin}
+              replaying={replay.isPending ? replay.variables : null}
+              onReplay={(id) => replay.mutate(id)}
             />
           ) : (
             <AutomationsLibrary

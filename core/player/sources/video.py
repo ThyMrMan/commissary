@@ -11,6 +11,8 @@ whether a browser can play it as it is.
 
 from __future__ import annotations
 
+import os
+import re
 from typing import Any, Dict, Optional
 
 from core.player.playable import Refused, Source
@@ -19,12 +21,15 @@ from core.player.playable import Refused, Source
 def _title(conn, kind: str, item_id: int) -> Optional[Dict[str, Any]]:
     """the rating that applies and the tmdb handle the media server relay needs"""
     if kind == "movie":
-        r = conn.execute("SELECT content_rating, tmdb_id FROM movies WHERE id = ?", (item_id,)).fetchone()
-        return {"rating": r[0], "tmdb_id": r[1]} if r else None
+        r = conn.execute(
+            "SELECT content_rating, tmdb_id, runtime_minutes FROM movies WHERE id = ?", (item_id,)
+        ).fetchone()
+        return {"rating": r[0], "tmdb_id": r[1], "runtime_minutes": r[2]} if r else None
     r = conn.execute(
-        "SELECT s.content_rating, s.tmdb_id, e.season_number, e.episode_number "
+        "SELECT s.content_rating, s.tmdb_id, e.season_number, e.episode_number, e.runtime_minutes "
         "FROM episodes e JOIN shows s ON s.id = e.show_id WHERE e.id = ?", (item_id,)).fetchone()
-    return {"rating": r[0], "tmdb_id": r[1], "season": r[2], "episode": r[3]} if r else None
+    return {"rating": r[0], "tmdb_id": r[1], "season": r[2], "episode": r[3],
+            "runtime_minutes": r[4]} if r else None
 
 
 def _file(conn, kind: str, item_id: int, part: Any) -> Optional[Dict[str, Any]]:
@@ -54,6 +59,26 @@ def _height(resolution) -> int | None:
     return int(digits) if digits.isdigit() else None
 
 
+def admit(kind: str, item_id: str) -> None:
+    """the title's own checks (it exists, its rating is within this
+    profile's cap), without looking for its files. raises Refused"""
+    from api.video import get_video_db
+    from api.video.kids import kind_allows, video_cap
+    try:
+        ident = int(item_id)
+    except ValueError:
+        raise Refused(400, "bad_id", "That isn't a library id.") from None
+    conn = get_video_db()._get_connection()
+    try:
+        title = _title(conn, kind, ident)
+    finally:
+        conn.close()
+    if not title:
+        raise Refused(404, "not_found", "That isn't in your library.")
+    if not kind_allows(video_cap(), "movie" if kind == "movie" else "show", title["rating"]):
+        raise Refused(403, "restricted", "That isn't available on this profile.")
+
+
 def locate(kind: str, item_id: str, part: Any = None) -> Source:
     from api.video import get_video_db
     from api.video.kids import kind_allows, video_cap
@@ -73,21 +98,38 @@ def locate(kind: str, item_id: str, part: Any = None) -> Source:
         # over the cap is refused before anything about its files is read
         if not kind_allows(video_cap(), "movie" if kind == "movie" else "show", title["rating"]):
             raise Refused(403, "restricted", "That isn't available on this profile.")
-        f = _file(conn, kind, ident, part)
+        # #2565: 'stream' asks for the stream folder's copy on purpose (a busy
+        # server, a file that's elsewhere); without a file it's the fallback
+        f = None if str(part or "") == "stream" else _file(conn, kind, ident, part)
     finally:
         conn.close()
     if not f:
+        streamed = _stream_source(db, kind, ident, title)
+        if streamed:
+            return streamed
         raise Refused(404, "no_file", "There's no file for that yet.")
 
     verdict = direct_play_verdict(f["path"], f["video_codec"], f["audio_codec"])
+    duration = float(f["runtime"]) if f["runtime"] else None
+    if not duration and title.get("runtime_minutes"):
+        try:
+            mins = float(title["runtime_minutes"])
+            if mins > 0:
+                duration = mins * 60.0
+        except (TypeError, ValueError):
+            pass
+    local = resolve_video_file_path(f["path"], video_base_dirs(db), size_bytes=f["size"])
+    if not duration and local:
+        from core.player.sources.youtube import _probe_duration
+        duration = _probe_duration(local)
     # what stats for nerds shows about the file (never where it is)
     extra = {"file_id": f["id"], "file": {"height": f["height"], "size_bytes": f["size"],
                                           "dynamic_range": f["dynamic_range"],
-                                          "runtime_seconds": f["runtime"]}}
+                                          "runtime_seconds": duration or f["runtime"]}}
     private = {"video_codec": f["video_codec"], "audio_codec": f["audio_codec"],
-               "height": f["height"], "dynamic_range": f["dynamic_range"]}
-    duration = float(f["runtime"]) if f["runtime"] else None
-    local = resolve_video_file_path(f["path"], video_base_dirs(db), size_bytes=f["size"])
+               "height": f["height"], "dynamic_range": f["dynamic_range"],
+               # its loudness is kept by file name + size (core/video/loudness)
+               "file_name": re.split(r"[\\/]", str(f["path"] or ""))[-1], "size_bytes": f["size"]}
     if local:
         return Source("file", mime_for(local), path=local, duration=duration, verdict=verdict,
                       extra=extra, private=private)
@@ -100,5 +142,40 @@ def locate(kind: str, item_id: str, part: Any = None) -> Source:
         extra["via"] = target.get("server")
         return Source("relay", mime_for(f["path"]), url=target["url"], duration=duration,
                       verdict=verdict, extra=extra, private=private)
+    streamed = _stream_source(db, kind, ident, title)
+    if streamed:
+        return streamed
     why = (target or {}).get("error") or "your media server had no file for it"
     raise Refused(404, "no_file", f"SoulSync can't reach the file, and {why}.")
+
+
+def _stream_source(db, kind: str, ident: int, title: Dict[str, Any]) -> Optional[Source]:
+    """the title's stream folder pointer as a source (#2565), or None. a
+    .strm url plays through the relay, a link or a .strm path as a file. one
+    that can't play says why instead of a plain no file"""
+    from core.video.direct_play import mime_for
+    from core.video.stream_links import stream_for
+    try:
+        link = stream_for(db, "movie" if kind == "movie" else "episode", ident)
+    except Exception:  # noqa: BLE001 - an install without stream folders
+        return None
+    if not link:
+        return None
+    if link["state"] != "ok":
+        raise Refused(404, "stream_broken", f"Its stream can't play: {link['error'] or link['state']}.")
+    target = str(link["target"] or "")
+    duration = None
+    try:
+        mins = float(title.get("runtime_minutes") or 0)
+        duration = mins * 60.0 if mins > 0 else None
+    except (TypeError, ValueError):
+        pass
+    extra = {"via": "stream", "stream": {"type": link["type"]}}
+    if target.lower().startswith(("http://", "https://")):
+        mime = mime_for(target.split("?", 1)[0])
+        # a stream url names no container more often than not: mp4 is the safe guess
+        return Source("relay", "video/mp4" if mime == "application/octet-stream" else mime, url=target,
+                      duration=duration, extra=extra, private={})
+    if not os.path.isfile(target):
+        raise Refused(404, "stream_broken", "Its stream points at a file that isn't there.")
+    return Source("file", mime_for(target), path=target, duration=duration, extra=extra, private={})

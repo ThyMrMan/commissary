@@ -122,6 +122,73 @@ def release_titles(albums) -> list:
     return out
 
 
+def _numbers_name_another_release(a: str, b: str) -> bool:
+    """a number in one title's own words ('Vessels 2.0') that the other title
+    has nowhere. a number only inside brackets is an edition note ('(25th
+    Anniversary)') and a number the other side has in brackets is the same
+    one written differently ('Hits, Vol. 2' / 'Hits (Vol. 2)')."""
+    from core.text.title_match import _title_numbers
+
+    def bare(title):
+        t = re.sub(r'\s*[\(\[].*?[\)\]]\s*', ' ', title or '')
+        return _title_numbers(re.sub(r'\s+[-–—]\s+.*$', '', t))
+
+    return bool(bare(a) - _title_numbers(b) or bare(b) - _title_numbers(a))
+
+
+def pick_album_match(title, albums, score, threshold, name_of=None, current_id=None):
+    """the best of an artist's releases for one library album title (#2391).
+
+    the album batches took the first release scoring over ``threshold``, and
+    the list comes newest first, so 'Vessels' got 'Vessels 2.0' and a plain
+    album got its deluxe reissue. now an exact title wins, then the highest
+    score, then the closest raw title. a release whose own title carries a
+    number the other doesn't have ('Vessels 2.0') is another release, never
+    a match. ``score(title, name) -> float``; returns the album or None.
+
+    ``current_id`` is the id the library album already carries for this
+    source (the release it was synced from): between releases of the same
+    title, that one wins over whichever the list names first (#2475).
+    """
+    from core.text.fold import fold_title
+    name_of = name_of or (lambda album: getattr(album, 'name', None) or '')
+    want = fold_title(title or '', drop_brackets=False)
+    best, best_key = None, None
+    for album in albums or []:
+        name = name_of(album) or ''
+        if _numbers_name_another_release(title or '', name):
+            continue
+        value = score(title, name)
+        if value < threshold:
+            continue
+        have = fold_title(name, drop_brackets=False)
+        own = current_id is not None and str(getattr(album, 'id', '')) == str(current_id)
+        key = (bool(want) and have == want, own, value, SequenceMatcher(None, want, have).ratio())
+        if best_key is None or key > best_key:
+            best, best_key = album, key
+    return best
+
+
+def album_current_id(db, album_id, service):
+    """the id a library album already carries for ``service`` (spotify_id or
+    external_ids), or None. never raises: no id is the old behaviour (#2475)"""
+    conn = None
+    try:
+        from core.library2.provider_ids import parse_external_ids
+        conn = db._get_connection()
+        row = conn.execute("SELECT * FROM lib2_albums WHERE id=?", (int(album_id),)).fetchone()
+        if row is None:
+            return None
+        keys = row.keys()
+        column = row["spotify_id"] if service == "spotify" and "spotify_id" in keys else None
+        return column or parse_external_ids(row["external_ids"] if "external_ids" in keys else None).get(service)
+    except Exception:  # noqa: BLE001 - no id is the old behaviour
+        return None
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 # --- Idle-queue back-off ----------------------------------------------------
 # Enrichment workers poll their queue on a fixed cadence even once there's
 # nothing left to enrich — a fully-caught-up library still runs the full

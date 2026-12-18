@@ -501,6 +501,29 @@ class ImageCache:
             logger.info("image_cache prune: %d expired, %d evicted for size", expired, evicted)
         return {"expired": expired, "evicted": evicted}
 
+    def forget_matching(self, fragments) -> int:
+        """Drop every cached copy (each size too) whose source URL contains one
+        of ``fragments``: a poster that just changed on the media server, so
+        the next view fetches the new one (#2491). Nothing else is touched."""
+        frags = sorted({str(f) for f in (fragments or ()) if f and len(str(f)) >= 8})
+        if not frags:
+            return 0
+        removed = 0
+        # one pass over the table per 200 posters: an apply run hands its
+        # whole batch over at the end, not one scan per poster
+        for i in range(0, len(frags), 200):
+            chunk = frags[i:i + 200]
+            clause = " OR ".join("instr(original_url, ?) > 0" for _ in chunk)
+            with self._db_lock:
+                with self._db() as conn:
+                    keys = [r["key"] for r in conn.execute(
+                        "SELECT key FROM image_cache WHERE " + clause, chunk).fetchall()]
+                    removed += self._delete_rows(conn, keys)
+                    conn.commit()
+        if removed:
+            logger.info("image_cache: %d cached copies of a changed image forgotten", removed)
+        return removed
+
     def clear(self) -> dict:
         """Empty the cache completely (the Settings button). Files and rows."""
         with self._db_lock:
@@ -1133,21 +1156,28 @@ _image_cache: Optional[ImageCache] = None
 _image_cache_lock = threading.Lock()
 
 
+def cache_root() -> Path:
+    """the image cache's folder. other derived pictures (chapter thumbnails,
+    core/player/chapter_thumbs.py) keep a folder of their own inside it.
+
+    the env override is the test suite's seam: without it a test that
+    reaches any image endpoint writes into the developer's LIVE cache from a
+    second process. from wsl that means a linux sqlite scribbling on a wal
+    the windows server has open, which is how boulder's index got corrupted
+    on sept 15 2026."""
+    cache_dir = (os.environ.get("SOULSYNC_IMAGE_CACHE_DIR")
+                 or config_manager.get("image_cache.path", "storage/image_cache"))
+    if not os.path.isabs(cache_dir):
+        cache_dir = str(config_manager.base_dir / cache_dir)
+    return Path(cache_dir)
+
+
 def get_image_cache() -> ImageCache:
     global _image_cache
     with _image_cache_lock:
         if _image_cache is None:
-            # the env override is the test suite's seam: without it a test
-            # that reaches any image endpoint writes into the developer's
-            # LIVE cache from a second process. from wsl that means a linux
-            # sqlite scribbling on a wal the windows server has open, which
-            # is how boulder's index got corrupted on sept 15 2026.
-            cache_dir = (os.environ.get("SOULSYNC_IMAGE_CACHE_DIR")
-                         or config_manager.get("image_cache.path", "storage/image_cache"))
-            if not os.path.isabs(cache_dir):
-                cache_dir = str(config_manager.base_dir / cache_dir)
             _image_cache = ImageCache(
-                cache_dir,
+                str(cache_root()),
                 ttl_seconds=int(config_manager.get("image_cache.ttl_seconds", DEFAULT_TTL_SECONDS)),
                 failed_ttl_seconds=int(config_manager.get("image_cache.failed_ttl_seconds", DEFAULT_FAILED_TTL_SECONDS)),
                 pending_ttl_seconds=int(config_manager.get(

@@ -31,6 +31,8 @@ export interface TitleRow extends FileFacts {
   id: number;
   kind: TitleKind;
   title: string;
+  /** the name Settings picks to show (#2367); title stays the server's */
+  display_title?: string | null;
   year: number | null;
   tmdb_id: number | null;
   matched: boolean;
@@ -62,6 +64,10 @@ export interface TitleRow extends FileFacts {
   studio?: string | null;
   /** the Shelf Life job's last verdict, while the job is on and has scored */
   shelf_life?: ShelfLife;
+  /** #2492: its poster carries an overlay SoulSync applied */
+  overlay?: boolean;
+  /** when that overlay was put on (it versions the poster's address, #2491) */
+  overlay_at?: string | null;
 }
 
 /** a score 0-100 (higher means keep), or the gate protecting the title */
@@ -159,7 +165,8 @@ export interface Facets {
   drives: (Counted & { size_bytes: number })[];
   needs: Record<Need, number>;
   quality_profiles: { id: number; name: string }[];
-  libraries: { id: number; name: string }[];
+  /** count: titles with files in it (#2501): a movie in Movies and Movies 4K counts in both */
+  libraries: { id: number; name: string; count?: number }[];
 }
 
 /** the page's filters, as the query string carries them */

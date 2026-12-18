@@ -447,6 +447,14 @@ export const SETTINGS_ENTRIES: SettingsEntry[] = entries([
     keywords: 'metasync node pool network',
   },
   {
+    label: 'Give back to MusicBrainz and AcoustID',
+    tab: 'connections',
+    anchor: { id: 'giveback-acoustid' },
+    file: 'connections-giveback.tsx',
+    hint: 'send fingerprints, ISRCs and missing albums',
+    keywords: 'give back contribute musicbrainz acoustid isrc fingerprint submit release add album',
+  },
+  {
     label: 'TMDB',
     tab: 'connections',
     anchor: heading('TMDB'),
@@ -503,7 +511,6 @@ export const SETTINGS_ENTRIES: SettingsEntry[] = entries([
     file: 'video-row-lists.tsx',
     hint: 'Discord, Telegram, ntfy and more',
     keywords: 'notify discord telegram pushbullet gotify ntfy webhook alerts',
-    side: 'video',
   },
 
   // ── Sources ──
@@ -611,9 +618,56 @@ export const SETTINGS_ENTRIES: SettingsEntry[] = entries([
     tab: 'downloads',
     anchor: id('prowlarr-url'),
     file: 'source-panels-more.tsx',
-    hint: 'indexers for torrents and usenet',
-    keywords: 'prowlarr indexers jackett api key',
-    open: { source: 'prowlarr' },
+    hint: 'Indexers for torrents and usenet',
+    keywords: 'prowlarr indexers jackett api key flaresolverr rate limit',
+  },
+  {
+    label: 'Download clients',
+    tab: 'downloads',
+    anchor: id('download-clients'),
+    file: 'downloads/clients-view.tsx',
+    hint: 'Torrent & Usenet client connections',
+    keywords: 'clients qbittorrent deluge transmission aria2 sabnzbd nzbget multiple',
+  },
+  {
+    label: 'Library Downloads',
+    tab: 'downloads',
+    anchor: id('library-downloads-view'),
+    file: 'downloads/library-downloads-view.tsx',
+    hint: 'Per-library clients, indexers, categories and paths',
+    keywords: 'library downloads routing override effective config category save path',
+  },
+  {
+    label: 'Minimum seeders & stalled torrents',
+    tab: 'downloads',
+    anchor: id('torrent-min-seeders'),
+    file: 'source-panels-more.tsx',
+    hint: 'Policies > Shared',
+    keywords: 'seeders stall timeout abandon pause dead torrent policy',
+  },
+  {
+    label: 'Music torrent seeding goals',
+    tab: 'downloads',
+    anchor: id('music-seed-ratio'),
+    file: 'source-panels-more.tsx',
+    hint: 'Policies > Music',
+    keywords: 'seed ratio hours remove torrent retention music policy',
+  },
+  {
+    label: 'Video torrent seeding & per-indexer goals',
+    tab: 'downloads',
+    anchor: id('video-seed-ratio'),
+    file: 'video-source-blocks.tsx',
+    hint: 'Policies > Video',
+    keywords: 'seed ratio hours pack tracker indexer override video policy',
+  },
+  {
+    label: 'Audiobook torrent seeding & cleanup',
+    tab: 'downloads',
+    anchor: id('audiobook-seed-ratio'),
+    file: 'source-panels-more.tsx',
+    hint: 'Policies > Audiobooks',
+    keywords: 'audiobook seed ratio hours private tracker mam retention usenet cleanup',
   },
   {
     label: 'Torrent client',
@@ -858,6 +912,15 @@ export const SETTINGS_ENTRIES: SettingsEntry[] = entries([
     keywords: 'transfer library folder output music path destination',
   },
   {
+    label: 'Secondary library',
+    tab: 'library',
+    anchor: id('secondary-enabled'),
+    file: 'library-secondary.tsx',
+    hint: 'holiday music in a folder of its own',
+    keywords:
+      'secondary library holiday christmas xmas kids folder route rules second library navidrome',
+  },
+  {
     label: 'Import folder',
     tab: 'library',
     anchor: id('staging-path'),
@@ -966,8 +1029,8 @@ export const SETTINGS_ENTRIES: SettingsEntry[] = entries([
     tab: 'library',
     anchor: id('disc-label'),
     file: 'library-organization.tsx',
-    hint: 'CD 1, Disc 1',
-    keywords: 'disc cd multi',
+    hint: 'Disc, CD, or no automatic disc folders',
+    keywords: 'disc cd multi flatten disable',
   },
   {
     label: 'Artist tag separator',
@@ -984,6 +1047,14 @@ export const SETTINGS_ENTRIES: SettingsEntry[] = entries([
     file: 'library-organization.tsx',
     hint: 'albums by two artists',
     keywords: 'collab collaboration album artist',
+  },
+  {
+    label: 'Titles shown as',
+    tab: 'library',
+    anchor: id('video-library-title'),
+    file: 'library-video-prefs.tsx',
+    hint: 'original or localized movie and show titles',
+    keywords: 'title language original localized translated french country name display',
   },
   {
     label: 'Movie naming template',
@@ -1032,6 +1103,14 @@ export const SETTINGS_ENTRIES: SettingsEntry[] = entries([
     file: 'library-processing.tsx',
     hint: 'tagging, artwork, lyrics',
     keywords: 'tags tagging cover art lyrics replaygain',
+  },
+  {
+    label: 'Generate synced lyrics locally with Whisper',
+    tab: 'library',
+    anchor: id('whisper-lyrics-enabled'),
+    file: 'library-processing.tsx',
+    hint: 'Post-Processing, local lyrics transcription',
+    keywords: 'whisper lyrics lrc transcribe automatic generate speech',
   },
   {
     label: 'Import',
@@ -1118,6 +1197,24 @@ export const SETTINGS_ENTRIES: SettingsEntry[] = entries([
     side: 'music',
   },
   {
+    label: 'Holiday music in mixes',
+    tab: 'discovery',
+    anchor: id('holiday-music-mode'),
+    file: 'discovery-tab.tsx',
+    hint: 'christmas songs only in season',
+    keywords: 'christmas xmas holiday season mixes radio december',
+    side: 'music',
+  },
+  {
+    label: 'Write a Holiday genre to your files',
+    tab: 'discovery',
+    anchor: id('holiday-write-tag'),
+    file: 'discovery-tab.tsx',
+    hint: 'for Navidrome and AudioMuse',
+    keywords: 'christmas holiday genre tag navidrome audiomuse',
+    side: 'music',
+  },
+  {
     label: 'Adventurousness',
     tab: 'discovery',
     anchor: id('discover-adventurousness'),
@@ -1136,6 +1233,14 @@ export const SETTINGS_ENTRIES: SettingsEntry[] = entries([
   },
 
   // ── Appearance ──
+  {
+    label: 'Theme',
+    tab: 'appearance',
+    anchor: id('profile-theme-picker'),
+    file: 'appearance-tab.tsx',
+    hint: 'system, light, dim, dark or oled',
+    keywords: 'theme light mode dark mode dim oled system appearance',
+  },
   {
     label: 'Accent color',
     tab: 'appearance',
@@ -1217,6 +1322,14 @@ export const SETTINGS_ENTRIES: SettingsEntry[] = entries([
     file: 'system-tab.tsx',
     hint: 'General, Database updates',
     keywords: 'workers threads database',
+  },
+  {
+    label: 'Background tasks',
+    tab: 'advanced',
+    anchor: heading('Outside services'),
+    file: 'system/tasks-view.tsx',
+    hint: 'Tasks: every worker, stuck runs, paused services',
+    keywords: 'tasks workers jobs running stuck paused outage down resume services enrichment',
   },
   {
     // the id it had before settings-bic phase 6: recents remember it
@@ -1464,6 +1577,15 @@ export const SETTINGS_ENTRIES: SettingsEntry[] = entries([
     hint: 'how devices reach this server from outside',
     keywords:
       'remote address domain tunnel port forward reachability reachable outside https tailscale',
+  },
+  {
+    label: 'Ways in without opening a port',
+    tab: 'devices',
+    anchor: id('devices-ways-in'),
+    file: 'devices/remote-access.tsx',
+    hint: "why the app can't get in from outside, and two free ways around it",
+    keywords:
+      'reach from anywhere remote access outside away cgnat carrier nat port forward blocked isp tailscale tailnet magicdns cloudflare tunnel cloudflared reachable',
   },
   {
     id: 'setting:advanced:server-fingerprint',

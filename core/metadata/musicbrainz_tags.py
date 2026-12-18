@@ -161,7 +161,8 @@ def release_tags(release, album_artist_names=None):
             tags[tag] = release[field].lower() if field == "status" else release[field]
     labels = release.get("label-info") or []
     for tag, values in (("LABEL", [(x.get("label") or {}).get("name") for x in labels]),
-                        ("CATALOGNUMBER", [x.get("catalog-number") for x in labels])):
+                        ("CATALOGNUMBER", [x.get("catalog-number") for x in labels]),
+                        ("MUSICBRAINZ_LABELID", [(x.get("label") or {}).get("id") for x in labels])):
         if any(values):
             tags[tag] = list(dict.fromkeys(v for v in values if v))
     media = release.get("media") or []
@@ -169,9 +170,22 @@ def release_tags(release, album_artist_names=None):
         tags["TOTALDISCS"] = str(len(media))
         if media[0].get("format"):
             tags["MEDIA"] = media[0]["format"]
+        if len(media) == 1 and (media[0].get("title") or "").strip():
+            tags["DISCSUBTITLE"] = media[0]["title"].strip()
     if (release.get("text-representation") or {}).get("script"):
         tags["SCRIPT"] = release["text-representation"]["script"]
     return tags
+
+
+#: the tags that name one release (one pressing of an album), not the song:
+#: what an edition switch rewrites, and takes out when the new release has
+#: none. ALBUMARTISTSORT and the artist ids follow the credit, not the pressing
+RELEASE_TAGS = (
+    "MUSICBRAINZ_RELEASE_ID", "MUSICBRAINZ_RELEASEGROUPID", "MUSICBRAINZ_ALBUMCOMMENT",
+    "MUSICBRAINZ_RELEASETRACKID", "MUSICBRAINZ_LABELID", "RELEASETYPE", "RELEASESTATUS",
+    "RELEASECOUNTRY", "BARCODE", "CATALOGNUMBER", "LABEL", "MEDIA", "ASIN", "SCRIPT",
+    "ORIGINALDATE", "ORIGINALYEAR", "ORIGINALALBUM", "DISCSUBTITLE",
+)
 
 
 # the tags with a frame or atom of their own (core/metadata/tagfields.py).
@@ -188,30 +202,105 @@ def tag_field(tag):
     and looked for somewhere else, and read back None."""
     from core.metadata import tagfields
     from core.metadata.source import ID3_TAG_MAP, MP4_TAG_MAP, VORBIS_TAG_MAP
-    if tag in _NATIVE_TAGS:
-        known = tagfields.FIELDS[tag.lower()]
-        # (the Vorbis key keeps the caller's spelling; the comment names are
-        # case-blind, and a mapped id still wins)
-        return tagfields.Field(known.id3, VORBIS_TAG_MAP.get(tag, tag), known.mp4, known.kind)
+    known = _native_field(tag)
+    if known is not None:
+        if str(tag or "").upper() in _NATIVE_TAGS:
+            # (the Vorbis key keeps the caller's spelling; the comment names are
+            # case-blind, and a mapped id still wins)
+            return tagfields.Field(known.id3, VORBIS_TAG_MAP.get(tag, tag), known.mp4, known.kind)
+        return tagfields.Field(known.id3, VORBIS_TAG_MAP.get(tag, known.vorbis), known.mp4, known.kind)
+    return _freeform_field(tag)
+
+
+def _native_field(tag):
+    """the table's entry for a tag the table knows (COMPOSER, KEY,
+    COMPILATION, ALBUM_ARTISTS...), else None. every field the table knows is
+    written where players and Picard read it: composer used to land in
+    TXXX:COMPOSER / ----:COMPOSER, key in the vorbis "key" comment and
+    compilation as the text "True" (tagging phase 2)"""
+    from core.metadata import tagfields
+    name = str(tag or "").lower()
+    if name in ("encoder", "quality", "artists", "lyrics"):
+        # encoder isn't SoulSync's to write; quality and artists keep their
+        # established custom homes; lyrics are native already (_NATIVE_TAGS)
+        return tagfields.FIELDS[name] if str(tag or "").upper() in _NATIVE_TAGS else None
+    return tagfields.FIELDS.get(name)
+
+
+def _freeform_field(tag):
+    """the custom-tag address a name gets when the table doesn't know it,
+    and where older SoulSync versions put the fields it does know"""
+    from core.metadata import tagfields
+    from core.metadata.source import ID3_TAG_MAP, MP4_TAG_MAP, VORBIS_TAG_MAP
     frame, desc = ID3_TAG_MAP.get(tag, ("TXXX", tag))
     id3 = "%s:%s" % (frame, desc) if frame in ("TXXX", "UFID") else frame
     return tagfields.Field(id3, VORBIS_TAG_MAP.get(tag, tag), "----:" + MP4_TAG_MAP.get(tag, tag))
 
 
+def _legacy_field(tag):
+    """where an older SoulSync wrote a field the table now places natively,
+    when that's a different spot (None when it's the same one)"""
+    if _native_field(tag) is None or str(tag or "").upper() in _NATIVE_TAGS:
+        return None
+    return _freeform_field(tag)
+
+
 def write_tag(audio, tag, value, symbols):
     """Write Picard's native frames/atoms and preserve multi-value fields."""
     from core.metadata import tagfields
+    field = tag_field(tag)
+    if field.kind == "tmcl":
+        pairs = tagfields._performer_pairs(value)
+        if not pairs:
+            return
+        _drop_legacy(audio, tag, field, symbols)
+        tagfields.write_at(audio, symbols, field, pairs)
+        return
     values = [str(v) for v in (value if isinstance(value, (list, tuple)) else [value]) if v is not None]
     if not values:
         return
-    field = tag_field(tag)
+    if field.kind == "flag" and tagfields._flag_off(values[0]):
+        # a flag set to false is no flag: the table's flag writer always
+        # writes "on", so "False" used to tag a file as a compilation
+        remove_tag(audio, tag, symbols)
+        return
     if tagfields.container(audio, symbols) == "vorbis" and field.vorbis != tag and tag in audio:
         del audio[tag]  # Remove SoulSync's legacy alias before writing Picard's key.
+    _drop_legacy(audio, tag, field, symbols)
     tagfields.write_at(audio, symbols, field, values)
+
+
+def _drop_legacy(audio, tag, field, symbols):
+    """take out the old custom-tag copy of a field now written natively, so a
+    file never holds both (only where the old spot differs from the new)"""
+    from core.metadata import tagfields
+    legacy = _legacy_field(tag)
+    if legacy is None:
+        return False
+    kind = tagfields.container(audio, symbols)
+    same = (kind == "id3" and legacy.id3.lower() == field.id3.lower()) or \
+           (kind == "mp4" and legacy.mp4.lower() == field.mp4.lower()) or \
+           (kind == "vorbis" and legacy.vorbis.lower() == field.vorbis.lower())
+    return False if same else tagfields.remove_at(audio, symbols, legacy)
 
 
 def read_tag(audio, tag, symbols):
     """Read the same native frame/atom used by write_tag."""
     from core.metadata import tagfields
     values = tagfields.read_at(audio, symbols, tag_field(tag))
+    if not values and _legacy_field(tag) is not None:
+        # a file an older version tagged keeps its value where it was put
+        values = tagfields.read_at(audio, symbols, _legacy_field(tag))
     return values[0] if values else None
+
+
+def remove_tag(audio, tag, symbols):
+    """Remove a tag written by write_tag (and any legacy Vorbis alias) (#2350)."""
+    from core.metadata import tagfields
+    field = tag_field(tag)
+    removed = tagfields.remove_at(audio, symbols, field)
+    if tagfields.container(audio, symbols) == "vorbis" and field.vorbis != tag and tag in audio:
+        del audio[tag]
+        removed = True
+    removed = _drop_legacy(audio, tag, field, symbols) or removed
+    return removed

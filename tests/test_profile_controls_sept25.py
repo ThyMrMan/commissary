@@ -8,6 +8,7 @@ from __future__ import annotations
 import io
 import os
 import tempfile
+import time
 from uuid import uuid4
 
 import pytest
@@ -52,6 +53,22 @@ def test_invites_and_avatars_are_open_before_sign_in():
     assert not is_open_profile_path('/api/profiles/3', 'GET')
 
 
+def test_signed_stream_routes_are_open_before_sign_in():
+    # cast-stream/cast-hls/token-stream: the ?ct= token in the url is the
+    # credential (one profile, one item), and a player fetching one has no
+    # session. every gate consults this list, so all of them leave the
+    # signed streams open — reads only, a write stays closed
+    for prefix in ('/api/player/cast-stream/', '/api/player/cast-hls/', '/api/player/token-stream/',
+                   '/api/player/token-transcode/'):
+        assert is_open_profile_path(prefix + 'movie/5', 'GET')
+        assert is_open_profile_path(prefix + 'movie/5', 'HEAD')
+        assert is_open_profile_path(prefix + 'movie/5', 'OPTIONS')
+        assert not is_open_profile_path(prefix + 'movie/5', 'POST')
+    # the plain stream is not signed: as gated as it ever was
+    assert not is_open_profile_path('/api/player/stream/movie/5', 'GET')
+    assert not is_open_profile_path('/api/player/transcode/movie/5', 'GET')
+
+
 # ── routes, for real ─────────────────────────────────────────────────────────
 
 web_server = pytest.importorskip('web_server')
@@ -62,6 +79,8 @@ def _as(pid, **extra):
     with c.session_transaction() as s:
         s.clear()
         s['profile_id'] = pid
+        # a browser that just confirmed it's them (core/security/step_up.py)
+        s['reauth_at'], s['reauth_pid'] = time.time(), pid
         s.update(extra)
     return c
 

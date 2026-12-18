@@ -51,6 +51,70 @@ _ID3_TEXT_FRAMES = {
     "TCOP": "copyright",
     "TPUB": "publisher",
     "TLAN": "language",
+    # the credits and classical fields, in their standard frames (tagging
+    # phase 2 moved them out of TXXX:COMPOSER and friends; the labels are the
+    # ones the TXXX walk gave them, so callers read the same keys)
+    "TCOM": "composer",
+    "TIT1": "grouping",
+    "TKEY": "key",
+    "TPE3": "conductor",
+    "TPE4": "remixer",
+    "TEXT": "lyricist",
+    "MVNM": "movement",
+    "TCMP": "compilation",
+    "TSOP": "artistsort",
+    "TSO2": "albumartistsort",
+    # tagging phase 3: release & original frames
+    "TMED": "media",
+    "TDOR": "originaldate",
+    "TSST": "discsubtitle",
+    "TOAL": "originalalbum",
+}
+
+# the inspector labels the shared writer places natively (musicbrainz_tags)
+_NATIVE_EDIT_FIELDS = {
+    "composer": "COMPOSER", "grouping": "GROUPING", "key": "KEY", "conductor": "CONDUCTOR",
+    "remixer": "REMIXER", "lyricist": "LYRICIST", "language": "LANGUAGE", "work": "WORK",
+    "movement": "MOVEMENT", "compilation": "COMPILATION", "album_artists": "ALBUM_ARTISTS",
+    "artistsort": "ARTISTSORT", "albumartistsort": "ALBUMARTISTSORT",
+    "producer": "PRODUCER", "engineer": "ENGINEER", "mixer": "MIXER", "arranger": "ARRANGER",
+    "performer": "PERFORMER", "explicit": "EXPLICIT", "mood": "MOOD",
+    "discsubtitle": "DISCSUBTITLE", "originalalbum": "ORIGINALALBUM",
+    "originaldate": "ORIGINALDATE", "originalyear": "ORIGINALYEAR", "media": "MEDIA",
+    "catalognumber": "CATALOGNUMBER", "barcode": "BARCODE", "releasecountry": "RELEASECOUNTRY",
+    "releasestatus": "RELEASESTATUS", "releasetype": "RELEASETYPE", "script": "SCRIPT",
+    "asin": "ASIN", "acoustid_id": "ACOUSTID_ID",
+    "musicbrainz_work_id": "MUSICBRAINZ_WORKID", "musicbrainz_workid": "MUSICBRAINZ_WORKID",
+    "musicbrainz_labelid": "MUSICBRAINZ_LABELID", "synced_lyrics": "SYNCED_LYRICS",
+}
+
+# a few keys mean the same field under two spellings: one label for both,
+# the one the old custom-tag walk produced
+_LABEL_ALIASES = {
+    "initialkey": "key",
+    "movementname": "movement",
+    "albumartists": "album_artists",
+    "itunesadvisory": "explicit",
+    "syncedlyrics": "synced_lyrics",
+    "musicbrainz album id": "musicbrainz_albumid",
+    "musicbrainz artist id": "musicbrainz_artistid",
+    "musicbrainz album artist id": "musicbrainz_albumartistid",
+    "musicbrainz release group id": "musicbrainz_releasegroupid",
+    "musicbrainz release track id": "musicbrainz_releasetrackid",
+    "musicbrainz track id": "musicbrainz_trackid",
+    "musicbrainz work id": "musicbrainz_work_id",
+    "musicbrainz label id": "musicbrainz_labelid",
+    "musicbrainz album type": "releasetype",
+    "musicbrainz album status": "releasestatus",
+    "musicbrainz album release country": "releasecountry",
+    "acoustid id": "acoustid_id",
+}
+
+_TIPL_ROLE_LABELS = {
+    "producer": "producer",
+    "engineer": "engineer",
+    "mix": "mixer",
+    "arranger": "arranger",
 }
 
 
@@ -64,6 +128,14 @@ _KNOWN_TXXX_DESCS = {
     "MusicBrainz Release Group Id": "musicbrainz_releasegroupid",
     "MusicBrainz Release Track Id": "musicbrainz_releasetrackid",
     "MusicBrainz Track Id": "musicbrainz_trackid",
+    "MusicBrainz Work Id": "musicbrainz_work_id",
+    "MusicBrainz Label Id": "musicbrainz_labelid",
+    "MusicBrainz Album Type": "releasetype",
+    "MusicBrainz Album Status": "releasestatus",
+    "MusicBrainz Album Release Country": "releasecountry",
+    "Acoustid Id": "acoustid_id",
+    "ITUNESADVISORY": "explicit",
+    "originalyear": "originalyear",
     "Spotify Track Id": "spotify_track_id",
     "Spotify Artist Id": "spotify_artist_id",
     "Spotify Album Id": "spotify_album_id",
@@ -116,7 +188,9 @@ _VORBIS_ALLOWED_KEYS = frozenset({
     "title", "artist", "albumartist", "album_artist", "album",
     "date", "year", "genre", "tracknumber", "discnumber",
     "tracktotal", "totaltracks", "totaldiscs", "bpm", "mood",
-    "copyright", "publisher", "language", "style", "quality",
+    # "label" is where the writers put the record label on vorbis (tagfields):
+    # it wasn't listed, so the tag view never showed it on flac, ogg or opus
+    "copyright", "publisher", "label", "language", "style", "quality",
     "isrc", "barcode", "catalognumber", "asin", "script",
     "media", "originaldate", "releasecountry", "releasestatus",
     "releasetype", "artists", "composer", "performer",
@@ -132,7 +206,13 @@ _VORBIS_ALLOWED_KEYS = frozenset({
     "genius_track_id", "genius_url", "lastfm_url",
     "replaygain_track_gain", "replaygain_track_peak",
     "replaygain_album_gain", "replaygain_album_peak",
-    "lyrics", "unsyncedlyrics",
+    "lyrics", "unsyncedlyrics", "syncedlyrics",
+    "grouping", "conductor", "remixer", "lyricist", "initialkey", "key",
+    "movementname", "movement", "work", "albumartists", "album_artists",
+    "compilation", "artistsort", "albumartistsort",
+    "discsubtitle", "originalalbum", "originalyear",
+    "producer", "engineer", "mixer", "arranger",
+    "itunesadvisory", "acoustid_id", "musicbrainz_workid", "musicbrainz_labelid",
 })
 
 
@@ -285,6 +365,47 @@ def _extract_tags(audio: Any, symbols: Any) -> Dict[str, str]:
                     out.setdefault("lyrics", val)
         except Exception as exc:  # noqa: S110 — optional USLT walk
             logger.debug("ID3 USLT walk failed: %s", exc)
+        # SYLT (synchronised lyrics, millisecond format=2 only).
+        try:
+            sylt_frames = [f for f in tags.getall("SYLT") if getattr(f, "format", None) == 2]
+            if sylt_frames:
+                from core.metadata.lyrics_tags import format_lrc
+                pairs = getattr(sylt_frames[0], "text", None) or []
+                if pairs:
+                    out.setdefault("synced_lyrics", format_lrc([(str(t), int(ms)) for t, ms in pairs]))
+        except Exception as exc:  # noqa: S110 — optional SYLT walk
+            logger.debug("ID3 SYLT walk failed: %s", exc)
+        # TIPL / IPLS (involved people: producer, engineer, mix, arranger).
+        try:
+            role_buckets: Dict[str, list] = {}
+            for frame_id in ("TIPL", "IPLS"):
+                for frame in tags.getall(frame_id):
+                    for pair in getattr(frame, "people", None) or []:
+                        if len(pair) < 2:
+                            continue
+                        label = _TIPL_ROLE_LABELS.get(str(pair[0]).casefold())
+                        person = str(pair[1] or "").strip()
+                        if label and person:
+                            role_buckets.setdefault(label, []).append(person)
+            for label, people in role_buckets.items():
+                out.setdefault(label, ", ".join(people))
+        except Exception as exc:  # noqa: S110 — optional TIPL walk
+            logger.debug("ID3 TIPL walk failed: %s", exc)
+        # TMCL (musician credits: performer:instrument).
+        try:
+            performers = []
+            for frame in tags.getall("TMCL"):
+                for pair in getattr(frame, "people", None) or []:
+                    if len(pair) < 2:
+                        continue
+                    inst = str(pair[0] or "").strip()
+                    person = str(pair[1] or "").strip()
+                    if person:
+                        performers.append(f"{person} ({inst})" if inst else person)
+            if performers:
+                out.setdefault("performer", ", ".join(performers))
+        except Exception as exc:  # noqa: S110 — optional TMCL walk
+            logger.debug("ID3 TMCL walk failed: %s", exc)
         return out
 
     # MP4 path.
@@ -301,17 +422,30 @@ def _extract_tags(audio: Any, symbols: Any) -> Dict[str, str]:
             "\xa9lyr": "lyrics",
             "tmpo": "bpm",
             "cprt": "copyright",
+            "\xa9wrt": "composer",
+            "\xa9grp": "grouping",
+            "\xa9wrk": "work",
+            "\xa9mvn": "movement",
+            "cpil": "compilation",
+            "rtng": "explicit",
+            "soar": "artistsort",
+            "soaa": "albumartistsort",
         }
         for key, label in _MP4_MAP.items():
             if key in tags:
                 val = _stringify(tags[key])
                 if val:
                     out[label] = val
+        if "lyrics" in out:
+            from core.metadata.lyrics_tags import is_synced_lrc
+            if is_synced_lrc(out["lyrics"]):
+                out.setdefault("synced_lyrics", out["lyrics"])
         # Freeform MP4 atoms — prefix ----:com.apple.iTunes:
         for k in tags.keys():
             if not isinstance(k, str) or not k.startswith("----"):
                 continue
             label = k.split(":")[-1].lower()
+            label = _LABEL_ALIASES.get(label, label)
             val = _stringify(tags[k])
             if val:
                 out[label] = val
@@ -333,7 +467,7 @@ def _extract_tags(audio: Any, symbols: Any) -> Dict[str, str]:
                     continue
             val = _stringify(tags[raw_key])
             if val:
-                out[lower] = val
+                out[_LABEL_ALIASES.get(lower, lower)] = val
     except Exception as exc:  # noqa: S110 — optional vorbis walk
         logger.debug("Vorbis tag walk failed: %s", exc)
     return out
@@ -389,11 +523,28 @@ def _stringify(value: Any) -> str:
         return ""
 
 
-def write_embedded_tag(file_path: str, tag_key: str, value: str | None) -> Dict[str, Any]:
+def write_embedded_tag(
+    file_path: str,
+    tag_key: str,
+    value: str | None,
+    *,
+    override_lock: bool = False,
+    track_id: int | None = None,
+) -> Dict[str, Any]:
     """Write or delete a tag in an audio file via mutagen.
 
     Atomic save via save_audio_file verifies that audio integrity is maintained.
+    Refuses to overwrite/delete a field locked via ``core.metadata.field_locks``
+    unless ``override_lock=True``.
     """
+    if not override_lock:
+        from core.metadata.field_locks import is_field_locked
+        if is_field_locked(file_path, tag_key, track_id=track_id):
+            return {
+                "success": False,
+                "locked": True,
+                "error": f"Field '{tag_key}' is locked.",
+            }
     symbols = get_mutagen_symbols()
     if symbols is None:
         return {"success": False, "error": "Mutagen is unavailable."}
@@ -439,8 +590,19 @@ def write_embedded_tag(file_path: str, tag_key: str, value: str | None) -> Dict[
     from core.metadata.common import save_audio_file
 
     try:
+        # the credits, classical and flag fields go through the shared writer
+        # every other path uses: their standard frame, the old custom-tag copy
+        # taken out, a false compilation removed (tagging phase 2). edits used
+        # to write the old custom keys beside the standard ones
+        native = _NATIVE_EDIT_FIELDS.get(tag_key)
+        if native is not None and tags is not None:
+            from core.metadata import musicbrainz_tags as MBT
+            if value:
+                MBT.write_tag(audio, native, value, symbols)
+            else:
+                MBT.remove_tag(audio, native, symbols)
         # ID3 (MP3)
-        if tags is not None and isinstance(tags, symbols.ID3):
+        elif tags is not None and isinstance(tags, symbols.ID3):
             desc = txxx_friendly_to_desc.get(tag_key)
             if desc is None and tag_key not in friendly_to_id3 and tag_key != "lyrics":
                 desc = tag_key.replace("_", " ").title()

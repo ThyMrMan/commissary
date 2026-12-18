@@ -272,6 +272,11 @@ export function cancelTask(playlistId: string, trackIndex: number): Promise<Canc
   );
 }
 
+/** Take a track out of a cooled source's line (#2414). It never started. */
+export function cancelWaiting(waitId: number): Promise<AdlResult> {
+  return readJson<AdlResult>(apiClient.post(`downloads/waiting/${waitId}/cancel`));
+}
+
 export interface CancelBatchResult extends AdlResult {
   cancelled_tasks?: number;
 }
@@ -401,6 +406,11 @@ export function quarantineDelete(
   return readJson<QuarantineDeleteResult>(
     apiClient.delete(options.siblings ? `${path}?siblings=1` : path),
   );
+}
+
+/** Delete exactly these entries: the review menu's "Delete all <group>". */
+export function quarantineDeleteMany(ids: string[]): Promise<QuarantineDeleteResult> {
+  return readJson<QuarantineDeleteResult>(apiClient.post('quarantine/delete', { json: { ids } }));
 }
 
 export function quarantineClear(): Promise<AdlResult> {

@@ -12,6 +12,7 @@
  * ONLY when no live per-hash state exists (534-542).
  */
 
+import type { ProfileFace } from '../../features/playlists/user-playlists';
 import type { MirroredPipelineState } from './-sync.pipeline';
 import type { SourceVertical } from './-sync.use-vertical';
 
@@ -88,6 +89,13 @@ export interface MirroredPlaylistRow {
    * so an append-only mirror can live next to a Daily Mix that reconciles.
    */
   sync_mode?: 'replace' | 'append' | 'reconcile' | null;
+  /**
+   * curated (#2506): the mirror is yours to arrange. your own songs and your
+   * order stay through a refresh; the source's new songs still come in.
+   */
+  curated?: boolean;
+  /** with curated: a song the source drops stays until you remove it */
+  keep_removed?: boolean;
   updated_at?: string;
   mirrored_at?: string;
   pipeline_state?: {
@@ -102,6 +110,18 @@ export interface MirroredPlaylistRow {
   auto_remove_fulfilled?: boolean;
   /** Upstream playlist ID or reference (e.g. for Spotify back-sync). */
   upstream_playlist_id?: string | null;
+  /** "don't count plays from this playlist" */
+  private_plays?: boolean;
+  /** a My Playlist takes back edits made in music apps (#2561) */
+  keep_server_edits?: boolean;
+  /** a user playlist of yours: how many people it's shared with */
+  member_count?: number | null;
+  /** shared with you by someone else: your role on it (absent: it's yours) */
+  my_role?: 'owner' | 'editor' | 'viewer' | null;
+  /** shared with you: whose it is */
+  owner_profile?: ProfileFace | null;
+  /** shared with you: your own profile id (leaving takes it off) */
+  my_profile_id?: number | null;
 }
 
 /** Per-source card icon (571-572); anything unlisted gets the clipboard. */
@@ -176,6 +196,12 @@ export interface MirroredTrack {
   server_placement?: ServerPlacement | null;
   /** for a duplicate: the playlist track it shares a file with */
   server_placement_with?: string;
+  /** the profile that added it, on a user playlist */
+  added_by_profile_id?: number | null;
+  /** hidden from this profile: an explicit song on a playlist shared with it */
+  hidden?: 'explicit';
+  /** a curated mirror's row (#2506): you put it in, or kept after the source dropped it */
+  origin?: 'manual' | 'kept' | null;
 }
 
 /** core/sync/server_placement.py */

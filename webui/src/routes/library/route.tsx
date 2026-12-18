@@ -10,9 +10,9 @@ import {
   LIBRARY_V2_QUERY_KEY,
   resolveLibraryV2DiscoveryArtistOwnership,
   libraryV2AlbumQueryOptions,
-  libraryV2AlbumsQueryOptions,
+  libraryV2AlbumsListQueryOptions,
   libraryV2ArtistQueryOptions,
-  libraryV2ArtistsQueryOptions,
+  libraryV2ArtistsListQueryOptions,
   libraryV2EnabledQueryOptions,
   libraryV2WantedQueryOptions,
 } from './-library-v2.api';
@@ -139,6 +139,7 @@ export const Route = createFileRoute('/library')({
     source: search.source,
     quality: search.quality,
     review: search.review,
+    holiday: search.holiday,
     dir: search.dir,
     completion: search.completion,
     missingMin: search.missingMin,
@@ -167,13 +168,13 @@ export const Route = createFileRoute('/library')({
         }),
       );
     } else if (deps.section === 'albums' && !deps.album && !deps.artist) {
-      void context.queryClient.prefetchQuery(libraryV2AlbumsQueryOptions(deps));
+      void context.queryClient.prefetchInfiniteQuery(libraryV2AlbumsListQueryOptions(deps));
     } else if (deps.album) {
       void context.queryClient.prefetchQuery(libraryV2AlbumQueryOptions(deps.album));
     } else if (deps.artist) {
       void context.queryClient.prefetchQuery(libraryV2ArtistQueryOptions(deps.artist));
     } else if (!deps.discover) {
-      void context.queryClient.prefetchQuery(libraryV2ArtistsQueryOptions(deps));
+      void context.queryClient.prefetchInfiniteQuery(libraryV2ArtistsListQueryOptions(deps));
     }
   },
   component: LibraryV2Page,

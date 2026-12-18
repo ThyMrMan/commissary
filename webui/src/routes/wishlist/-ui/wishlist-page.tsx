@@ -46,6 +46,7 @@ import {
   useWishlistRun,
   type WishlistRunScope,
 } from '../-wishlist.run';
+import { onUseFileLinked } from '../../library/-ui/use-file-host';
 import { Route } from '../route';
 import { NebulaStage, NebulaZone } from './nebula-parts';
 import { VideoWishlist } from './video-wishlist';
@@ -81,7 +82,7 @@ export function WishlistPage() {
   const search = Route.useSearch();
   // the video tabs ask for the video wishlist's permission, not the music one
   useReactPageShell('wishlist', isVideoMedia(search.media) ? `?media=${search.media}` : undefined);
-  const { profileId } = useProfile();
+  const { profileId, isAdmin } = useProfile();
   const navigate = useNavigate({ from: Route.fullPath });
 
   if (isVideoMedia(search.media)) {
@@ -90,6 +91,7 @@ export function WishlistPage() {
         <div className="pgf-page">
           <VideoWishlist
             profileId={profileId}
+            canSeeEveryone={Boolean(isAdmin)}
             media={search.media}
             query={search.q}
             failing={search.failing}
@@ -148,8 +150,10 @@ function MusicWishlistPage() {
   // each view remembers how you like to scan it.
   const [nebulaSort, setNebulaSort] = useState<NebulaSort>('busiest');
 
-  const statsQuery = useQuery(wishlistStatsQueryOptions(profileId));
-  const cycleQuery = useQuery(wishlistCycleQueryOptions(profileId));
+  // the music hero's figures: the audiobook tab never waits on them (#2603)
+  const musicTab = media !== 'audiobooks';
+  const statsQuery = useQuery({ ...wishlistStatsQueryOptions(profileId), enabled: musicTab });
+  const cycleQuery = useQuery({ ...wishlistCycleQueryOptions(profileId), enabled: musicTab });
   const retryProfileQuery = useQuery(wishlistRetryProfileQueryOptions(profileId));
   // "Whole album via Lidarr": on, grabs go to Lidarr (whole albums); off, to
   // the next hybrid source. Starts at the setting's default.
@@ -265,9 +269,18 @@ function MusicWishlistPage() {
 
   const refresh = () => queryClient.invalidateQueries({ queryKey: WISHLIST_QUERY_KEY });
 
+  // a file linked from a row's "use a file I have" takes the row off
+  useEffect(
+    () =>
+      onUseFileLinked(() => {
+        void queryClient.invalidateQueries({ queryKey: WISHLIST_QUERY_KEY });
+      }),
+    [queryClient],
+  );
+
   const { processing: liveProcessing, batchId: liveBatchId } = useLiveWishlist(() => {
     void refresh();
-  });
+  }, musicTab);
   // the id from our own start shows the strip at once; the live poll takes over
   // within a tick and also picks up runs the auto timer started
   const [startedBatchId, setStartedBatchId] = useState<string | null>(null);

@@ -657,7 +657,7 @@ def test_enrichment_config_save_load(tmp_path, monkeypatch):
             "subdl_api_key": "", "subsource_api_key": "",
             "ryd_enabled": True, "sponsorblock_enabled": True, "dearrow_enabled": True,
             "tvmaze_enabled": True, "anilist_enabled": True, "wikidata_enabled": True,
-            "billboard_autoplay": True, "watch_region": "US"}
+            "billboard_autoplay": True, "watch_region": "US", "library_title": ""}
         client.post("/api/video/enrichment/config",
                     json={"tmdb_api_key": "abc", "tvdb_api_key": "xyz", "omdb_api_key": "om",
                           "fanart_api_key": "fa", "opensubtitles_api_key": "os",
@@ -671,7 +671,7 @@ def test_enrichment_config_save_load(tmp_path, monkeypatch):
             "subdl_api_key": "sdl", "subsource_api_key": "sso",
             "ryd_enabled": False, "sponsorblock_enabled": True, "dearrow_enabled": True,
             "tvmaze_enabled": True, "anilist_enabled": True, "wikidata_enabled": True,
-            "billboard_autoplay": False, "watch_region": "GB"}
+            "billboard_autoplay": False, "watch_region": "GB", "library_title": ""}
         assert db.get_setting("tmdb_api_key") == "abc" and db.get_setting("omdb_api_key") == "om"
         assert client.get("/api/video/prefs").get_json() == {
             "billboard_autoplay": False, "watch_region": "GB", "subtitle_langs": ["en"]}
@@ -714,7 +714,11 @@ def test_downloads_config_save_load(tmp_path, monkeypatch):
             # Remove Completed (usenet) is opt-in: off until someone picks it
             "usenet_remove_completed": "off",
             "redownload_failed": True,
+            # #2502: programs and shortcuts refused (on), the slow rule off
+            "block_unsafe_files": True, "slow_min_kbps": 0, "slow_max_eta_hours": 0,
             "monitor_specials": True,
+            # the countries whose titles a search asks under too (#2367)
+            "alt_title_countries": [],
             "movies_additional_paths": [], "tv_additional_paths": [], "home_paths": [],
             # the optional 4K libraries, off until switched on
             "movies_4k_enabled": False, "movies_4k_path": "",
@@ -733,7 +737,11 @@ def test_downloads_config_save_load(tmp_path, monkeypatch):
             "seed_mode": "soulsync", "seed_overrides": {},
             "usenet_remove_completed": "files",
             "redownload_failed": True,
+            # #2502: programs and shortcuts refused (on), the slow rule off
+            "block_unsafe_files": True, "slow_min_kbps": 0, "slow_max_eta_hours": 0,
             "monitor_specials": True,
+            # the countries whose titles a search asks under too (#2367)
+            "alt_title_countries": [],
             "movies_additional_paths": [], "tv_additional_paths": [], "home_paths": [],
             # the optional 4K libraries, off until switched on
             "movies_4k_enabled": False, "movies_4k_path": "",
