@@ -1,0 +1,325 @@
+"""Integration tests for acquisition drain, RSS sync, download monitor, manual import, and SoulSync migration."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+
+import httpx
+import pytest
+
+from backend.clients.plex import PlexClient
+from backend.clients.prowlarr import ProwlarrClient
+from backend.clients.qbittorrent import QBittorrentClient
+from backend.clients.tmdb import TMDBClient
+from backend.config import SettingsStore
+from backend.crypto import CryptoBox
+from backend.db import Database
+from backend.engine.acquisition import run_rss_sync, run_wishlist_drain
+from backend.engine.download_monitor import DownloadMonitor
+from backend.engine.events import EventBus
+from backend.engine.manual_import import preview_manual_import, run_manual_import
+from backend.migrate_soulsync import import_from_soulsync_db
+
+
+@pytest.fixture()
+def stack(tmp_path: Path):
+    db = Database(tmp_path / "commissary.db")
+    crypto = CryptoBox(tmp_path / ".key")
+    settings = SettingsStore(db, crypto)
+    settings.set("prowlarr.url", "http://prow.local")
+    settings.set("prowlarr.api_key", "pk")
+    settings.set("qbittorrent.url", "http://qbit.local")
+    settings.set("qbittorrent.seed_ratio_goal", 1.0)
+    settings.set("import.min_free_gb", 0.0)
+    settings.set("plex.url", "http://plex.local")
+    settings.set("plex.token", "pt")
+    dl_dir = tmp_path / "downloads"
+    media_dir = tmp_path / "media"
+    dl_dir.mkdir()
+    media_dir.mkdir()
+    settings.set("qbittorrent.download_paths", [str(dl_dir)])
+
+    with db.write() as conn:
+        conn.execute(
+            "UPDATE libraries SET root_path=?, plex_section_key='1' WHERE kind='movie'",
+            (str(media_dir / "movies"),),
+        )
+        conn.execute(
+            "UPDATE libraries SET root_path=?, plex_section_key='2' WHERE kind='show' AND series_type='standard'",
+            (str(media_dir / "tv"),),
+        )
+        conn.execute(
+            "UPDATE libraries SET root_path=?, plex_section_key='3' WHERE kind='show' AND series_type='anime'",
+            (str(media_dir / "anime"),),
+        )
+    return db, settings, dl_dir, media_dir
+
+
+async def test_full_grab_settle_import_and_seed_cleanup(stack):
+    db, settings, dl_dir, media_dir = stack
+    movie_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    src_file = dl_dir / "Dune.Part.Two.2024.1080p.WEB-DL-NTb.mkv"
+    src_file.write_bytes(b"movie payload bytes" * 50)
+
+    with db.write() as conn:
+        conn.execute(
+            "INSERT INTO wishlist (kind, tmdb_id, title, year, status) VALUES ('movie', 693134, 'Dune: Part Two', 2024, 'wanted')"
+        )
+
+    state = {"ratio": 0.2, "removed": False, "plex_refreshed": False}
+
+    def prow_handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "protocol": "torrent",
+                    "title": "Dune.Part.Two.2024.1080p.WEB-DL-NTb",
+                    "guid": "g-dune",
+                    "downloadUrl": f"magnet:?xt=urn:btih:{movie_hash}",
+                    "indexer": "MockIdx",
+                    "infoUrl": "https://idx/dune",
+                    "size": 5_000_000_000,
+                    "seeders": 25,
+                }
+            ],
+        )
+
+    def qbit_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/auth/login") or req.url.path.endswith("/torrents/add"):
+            return httpx.Response(200, text="Ok.")
+        if req.url.path.endswith("/torrents/files"):
+            return httpx.Response(200, json=[{"name": src_file.name}])
+        if req.url.path.endswith("/torrents/info"):
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "hash": movie_hash,
+                        "name": src_file.name,
+                        "state": "uploading",
+                        "progress": 1.0,
+                        "size": src_file.stat().st_size,
+                        "ratio": state["ratio"],
+                        "seeding_time": 100,
+                        "content_path": str(src_file),
+                    }
+                ],
+            )
+        if req.url.path.endswith("/torrents/delete"):
+            state["removed"] = True
+            return httpx.Response(200, text="Ok.")
+        return httpx.Response(200, text="Ok.")
+
+    def plex_handler(req: httpx.Request) -> httpx.Response:
+        if "/refresh" in req.url.path:
+            state["plex_refreshed"] = True
+        return httpx.Response(200, json={})
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(prow_handler)) as p_http,
+        httpx.AsyncClient(transport=httpx.MockTransport(qbit_handler)) as q_http,
+        httpx.AsyncClient(transport=httpx.MockTransport(plex_handler)) as x_http,
+    ):
+        prow = ProwlarrClient(settings, http=p_http)
+        qbit = QBittorrentClient(settings, http=q_http)
+        plex = PlexClient(settings, http=x_http)
+        tmdb = TMDBClient(settings, db)
+        events = EventBus()
+
+        drain_res = await run_wishlist_drain(db, settings, prow, qbit, tmdb)
+        assert drain_res["grabbed"] == 1
+
+        mon = DownloadMonitor(db, settings, qbit, plex, events)
+        # Tick 1: enters settling (1st snapshot)
+        t1 = await mon.tick()
+        assert t1["imported"] == 0
+        # Tick 2: settles -> imports -> transitions to seeding + refreshes Plex
+        t2 = await mon.tick()
+        assert t2["imported"] == 1
+        assert state["plex_refreshed"] is True
+        assert list((media_dir / "movies").rglob("*.mkv"))
+
+        # Tick 3: seeding goal reached -> removes torrent & marks completed
+        state["ratio"] = 1.5
+        t3 = await mon.tick()
+        assert t3["cleaned"] == 1
+        assert state["removed"] is True
+
+
+async def test_rar_only_torrent_refused_and_blocklisted(stack):
+    db, settings, _, _ = stack
+    bad_hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    with db.write() as conn:
+        conn.execute(
+            """INSERT INTO downloads (kind, tmdb_id, release_title, qbit_hash, status)
+               VALUES ('movie', 100, 'Bad.RAR.Movie.2024.1080p', ?, 'downloading')""",
+            (bad_hash,),
+        )
+
+    removed = []
+
+    def qbit_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/auth/login"):
+            return httpx.Response(200, text="Ok.")
+        if req.url.path.endswith("/torrents/info"):
+            return httpx.Response(
+                200, json=[{"hash": bad_hash, "name": "Bad.RAR", "state": "downloading", "progress": 0.2, "dlspeed": 1000}]
+            )
+        if req.url.path.endswith("/torrents/files"):
+            return httpx.Response(200, json=[{"name": "movie.part01.rar"}, {"name": "movie.r00"}])
+        if req.url.path.endswith("/torrents/delete"):
+            removed.append(bad_hash)
+            return httpx.Response(200, text="Ok.")
+        return httpx.Response(200, text="Ok.")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(qbit_handler)) as q_http:
+        qbit = QBittorrentClient(settings, http=q_http)
+        plex = PlexClient(settings)
+        mon = DownloadMonitor(db, settings, qbit, plex, EventBus())
+        res = await mon.tick()
+        assert res["failed"] == 1
+        assert removed == [bad_hash]
+
+    with db.read() as conn:
+        bl = conn.execute("SELECT release_title FROM release_blocklist").fetchall()
+        assert len(bl) == 1 and bl[0]["release_title"] == "Bad.RAR.Movie.2024.1080p"
+
+
+async def test_rss_grabs_season_pack_and_holds_only_show(stack):
+    db, settings, _, _ = stack
+    pack_hash = "cccccccccccccccccccccccccccccccccccccccc"
+    with db.write() as conn:
+        for ep in (1, 2, 3):
+            conn.execute(
+                """INSERT INTO wishlist (kind, tmdb_id, title, year, season_number, episode_number, air_date, status)
+                   VALUES ('episode', 9, 'Silo', 2023, 2, ?, '2025-01-01', 'wanted')""",
+                (ep,),
+            )
+
+    def prow_handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "protocol": "torrent",
+                    "title": "Silo.S02.1080p.WEB-DL-NTb",
+                    "guid": "g-pack",
+                    "downloadUrl": f"magnet:?xt=urn:btih:{pack_hash}",
+                    "indexer": "MockIdx",
+                    "size": 15_000_000_000,
+                    "seeders": 40,
+                },
+                {
+                    "protocol": "torrent",
+                    "title": "Silo.S02E01.1080p.WEB-DL-NTb",
+                    "guid": "g-ep1",
+                    "downloadUrl": "magnet:?xt=urn:btih:dddddddddddddddddddddddddddddddddddddddd",
+                    "indexer": "MockIdx",
+                    "size": 2_000_000_000,
+                    "seeders": 40,
+                },
+            ],
+        )
+
+    def qbit_handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="Ok.")
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(prow_handler)) as p_http,
+        httpx.AsyncClient(transport=httpx.MockTransport(qbit_handler)) as q_http,
+    ):
+        res = await run_rss_sync(db, settings, ProwlarrClient(settings, http=p_http), QBittorrentClient(settings, http=q_http))
+        assert res["grabbed"] == 1
+    with db.read() as conn:
+        dls = conn.execute("SELECT kind, release_title FROM downloads").fetchall()
+        assert len(dls) == 1 and dls[0]["kind"] == "season"
+
+
+async def test_manual_import_fansub_folder(stack):
+    db, settings, dl_dir, media_dir = stack
+    with db.write() as conn:
+        anime_lib = conn.execute("SELECT id FROM libraries WHERE series_type='anime'").fetchone()["id"]
+        cur = conn.execute(
+            "INSERT INTO shows (tmdb_id, tvdb_id, library_id, title, year, series_type) VALUES (37854, 81797, ?, 'One Piece', 1999, 'anime')",
+            (anime_lib,),
+        )
+        sid = int(cur.lastrowid)
+        conn.execute(
+            "INSERT INTO episodes (show_id, season_number, episode_number, absolute_number, title) VALUES (?, 20, 179, 1071, 'Peak')",
+            (sid,),
+        )
+
+    folder = dl_dir / "OnePieceBatch"
+    folder.mkdir()
+    ep_file = folder / "[SubsPlease] One Piece - 1071 (1080p).mkv"
+    ep_file.write_bytes(b"anime bytes" * 50)
+
+    previews = preview_manual_import(
+        db,
+        source_path=str(folder),
+        scope="show",
+        library_id=anime_lib,
+        tmdb_id=37854,
+        title="One Piece",
+        year=1999,
+        tvdb_id=81797,
+    )
+    assert len(previews) == 1
+    assert previews[0]["season"] == 20 and previews[0]["episode"] == 179
+    assert "S20E179 - 1071" in previews[0]["plan"]["dest_path"]
+
+    plex = PlexClient(settings)
+    res = await run_manual_import(db, settings, plex, items=previews, library_id=anime_lib)
+    assert res["imported"] == 1
+    assert list((media_dir / "anime").rglob("*.mkv"))
+
+
+def test_soulsync_video_db_migration(tmp_path: Path):
+    # Create a mock legacy SoulSync video_library.db
+    legacy = tmp_path / "video_library.db"
+    conn = sqlite3.connect(str(legacy))
+    conn.executescript(
+        """
+        CREATE TABLE video_libraries (
+            id INTEGER PRIMARY KEY, kind TEXT, name TEXT, path TEXT,
+            enabled INTEGER, is_default INTEGER, options TEXT
+        );
+        CREATE TABLE video_title_overrides (
+            kind TEXT, tmdb_id INTEGER, aka_titles TEXT, series_type TEXT, season_pack_mode TEXT
+        );
+        CREATE TABLE video_wishlist (
+            id INTEGER PRIMARY KEY, kind TEXT, tmdb_id INTEGER, title TEXT, year INTEGER,
+            poster_url TEXT, season_number INTEGER, episode_number INTEGER, air_date TEXT, status TEXT
+        );
+        CREATE TABLE video_settings (key TEXT PRIMARY KEY, value TEXT);
+        """
+    )
+    conn.execute(
+        "INSERT INTO video_libraries VALUES (10, 'movie', '4K Movies', '/media/movies-4k', 1, 0, ?)",
+        (json.dumps({"qbit_category": "movies-4k"}),),
+    )
+    conn.execute(
+        "INSERT INTO video_title_overrides VALUES ('show', 9, ?, 'standard', 'only')",
+        (json.dumps(["Wool"]),),
+    )
+    conn.execute(
+        "INSERT INTO video_wishlist VALUES (1, 'movie', 693134, 'Dune: Part Two', 2024, NULL, NULL, NULL, NULL, 'wanted')"
+    )
+    conn.execute(
+        "INSERT INTO video_wishlist VALUES (2, 'video', 999, 'YT Video Skipped', 2024, NULL, NULL, NULL, NULL, 'wanted')"
+    )
+    conn.execute("INSERT INTO video_settings VALUES ('plex_url', 'http://192.168.1.5:32400')")
+    conn.commit()
+    conn.close()
+
+    target_db = Database(tmp_path / "commissary_v2.db")
+    settings = SettingsStore(target_db, CryptoBox(tmp_path / ".key"))
+    res = import_from_soulsync_db(target_db, settings, legacy)
+    assert res["ok"] is True
+    assert res["imported"]["libraries"] == 1
+    assert res["imported"]["title_overrides"] == 1
+    assert res["imported"]["wishlist"] == 1  # YouTube 'video' row skipped!
+    assert settings.get("plex.url") == "http://192.168.1.5:32400"

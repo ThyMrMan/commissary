@@ -1,0 +1,248 @@
+"""Wishlist, manual Prowlarr search, active downloads, manual folder import, and SSE events."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+
+from backend.auth import CurrentUser, require_admin, require_user
+from backend.engine.acquisition import enqueue_candidate, search_and_rank_for_item
+from backend.engine.manual_import import (
+    browse_directory,
+    list_import_roots,
+    preview_manual_import,
+    run_manual_import,
+)
+
+router = APIRouter(tags=["downloads"])
+
+
+class WishlistAddBody(BaseModel):
+    kind: str  # movie | episode
+    tmdb_id: int
+    title: str
+    year: int | None = None
+    poster_url: str | None = None
+    target_library_id: int | None = None
+    season_number: int | None = None
+    episode_number: int | None = None
+    air_date: str | None = None
+
+
+class ManualSearchBody(BaseModel):
+    kind: str  # movie | episode | season
+    tmdb_id: int
+    title: str
+    year: int | None = None
+    season_number: int | None = None
+    episode_number: int | None = None
+    target_library_id: int | None = None
+
+
+class GrabBody(BaseModel):
+    scope: str  # movie | episode | season
+    candidate: dict[str, Any]
+    context: dict[str, Any]
+    wishlist_id: int | None = None
+
+
+class ManualImportPreviewBody(BaseModel):
+    source_path: str
+    scope: str  # movie | show
+    library_id: int
+    tmdb_id: int
+    title: str
+    year: int | None = None
+    tvdb_id: int | None = None
+    imdb_id: str | None = None
+    season_override: int | None = None
+
+
+class ManualImportExecuteBody(BaseModel):
+    library_id: int
+    items: list[dict[str, Any]]
+    mode: str | None = None
+
+
+@router.get("/api/wishlist")
+async def list_wishlist(request: Request, _user: CurrentUser = Depends(require_user)):
+    with request.app.state.db.read() as conn:
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                """SELECT w.*, l.name AS target_library_name
+                   FROM wishlist w LEFT JOIN libraries l ON l.id = w.target_library_id
+                   WHERE w.status != 'completed'
+                   ORDER BY w.created_at DESC"""
+            ).fetchall()
+        ]
+    return {"items": rows}
+
+
+@router.post("/api/wishlist")
+async def add_wishlist(
+    body: WishlistAddBody, request: Request, user: CurrentUser = Depends(require_admin)
+):
+    if body.kind not in ("movie", "episode"):
+        raise HTTPException(status_code=400, detail="kind must be 'movie' or 'episode'")
+    with request.app.state.db.write() as conn:
+        cur = conn.execute(
+            """INSERT INTO wishlist
+               (kind, tmdb_id, target_library_id, title, year, poster_url,
+                season_number, episode_number, air_date, requested_by_user_id, status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'wanted')""",
+            (
+                body.kind,
+                body.tmdb_id,
+                body.target_library_id,
+                body.title,
+                body.year,
+                body.poster_url,
+                body.season_number,
+                body.episode_number,
+                body.air_date,
+                user.id,
+            ),
+        )
+        wid = int(cur.lastrowid)
+    return {"id": wid}
+
+
+@router.delete("/api/wishlist/{item_id}")
+async def delete_wishlist(
+    item_id: int, request: Request, _admin: CurrentUser = Depends(require_admin)
+):
+    with request.app.state.db.write() as conn:
+        conn.execute("DELETE FROM wishlist WHERE id = ?", (item_id,))
+    return {"ok": True}
+
+
+@router.post("/api/search/manual")
+async def manual_search(
+    body: ManualSearchBody, request: Request, _admin: CurrentUser = Depends(require_admin)
+):
+    if not request.app.state.prowlarr.configured:
+        raise HTTPException(status_code=400, detail="Prowlarr is not configured in Settings")
+    ranked, ctx = await search_and_rank_for_item(
+        request.app.state.db,
+        request.app.state.settings,
+        request.app.state.prowlarr,
+        request.app.state.tmdb,
+        body.model_dump(),
+    )
+    return {"candidates": ranked, "context": ctx}
+
+
+@router.post("/api/downloads/grab")
+async def grab_release(
+    body: GrabBody, request: Request, _admin: CurrentUser = Depends(require_admin)
+):
+    if not request.app.state.qbit.configured:
+        raise HTTPException(status_code=400, detail="qBittorrent is not configured in Settings")
+    res = await enqueue_candidate(
+        request.app.state.db,
+        request.app.state.settings,
+        request.app.state.qbit,
+        body.candidate,
+        scope=body.scope,
+        context=body.context,
+        wishlist_id=body.wishlist_id,
+    )
+    if not res:
+        raise HTTPException(status_code=502, detail="qBittorrent refused the torrent")
+    request.app.state.scheduler.wake()
+    request.app.state.events.publish("download:update", {"id": res["id"], "status": "downloading"})
+    return res
+
+
+@router.get("/api/downloads")
+async def list_downloads(request: Request, _user: CurrentUser = Depends(require_user)):
+    with request.app.state.db.read() as conn:
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                """SELECT d.*, l.name AS library_name
+                   FROM downloads d LEFT JOIN libraries l ON l.id = d.target_library_id
+                   ORDER BY d.id DESC LIMIT 200"""
+            ).fetchall()
+        ]
+    return {"downloads": rows}
+
+
+@router.delete("/api/downloads/{dl_id}")
+async def cancel_download(
+    dl_id: int,
+    request: Request,
+    delete_files: bool = Query(True),
+    _admin: CurrentUser = Depends(require_admin),
+):
+    with request.app.state.db.read() as conn:
+        row = conn.execute("SELECT * FROM downloads WHERE id = ?", (dl_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Download not found")
+    if row["qbit_hash"] and request.app.state.qbit.configured:
+        await request.app.state.qbit.remove_torrent(row["qbit_hash"], delete_files=delete_files)
+    with request.app.state.db.write() as conn:
+        conn.execute("DELETE FROM downloads WHERE id = ?", (dl_id,))
+    return {"ok": True}
+
+
+# ── Manual Folder Importer ──────────────────────────────────────────────────
+
+
+@router.get("/api/manual-import/roots")
+async def manual_import_roots(request: Request, _admin: CurrentUser = Depends(require_admin)):
+    return {"roots": list_import_roots(request.app.state.settings)}
+
+
+@router.get("/api/manual-import/browse")
+async def manual_import_browse(
+    request: Request,
+    path: str = Query(...),
+    _admin: CurrentUser = Depends(require_admin),
+):
+    roots = list_import_roots(request.app.state.settings)
+    try:
+        return browse_directory(path, roots)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@router.post("/api/manual-import/preview")
+async def manual_import_preview(
+    body: ManualImportPreviewBody, request: Request, _admin: CurrentUser = Depends(require_admin)
+):
+    try:
+        items = preview_manual_import(request.app.state.db, **body.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"items": items}
+
+
+@router.post("/api/manual-import/execute")
+async def manual_import_execute(
+    body: ManualImportExecuteBody, request: Request, _admin: CurrentUser = Depends(require_admin)
+):
+    return await run_manual_import(
+        request.app.state.db,
+        request.app.state.settings,
+        request.app.state.plex,
+        items=body.items,
+        library_id=body.library_id,
+        mode=body.mode,
+    )
+
+
+# ── Live SSE Events ─────────────────────────────────────────────────────────
+
+
+@router.get("/api/events")
+async def sse_events(request: Request, _user: CurrentUser = Depends(require_user)):
+    return StreamingResponse(
+        request.app.state.events.subscribe(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )

@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+backend/static/
+
+# Local runtime data
+data/
+config/
+logs/
+*.db
+*.db-shm
+*.db-wal
+.encryption_key
+.env

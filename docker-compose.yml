@@ -1,0 +1,16 @@
+services:
+  commissary-v2:
+    image: ghcr.io/thymrman/commissary-v2:latest
+    container_name: commissary-v2
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      - PUID=99
+      - PGID=100
+      - TZ=America/New_York
+    volumes:
+      - /mnt/user/appdata/commissary-v2/config:/config
+      - /mnt/user/appdata/commissary-v2/data:/data
+      - /mnt/user/data/media:/media
+      - /mnt/user/data/torrents:/downloads
